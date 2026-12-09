@@ -1,0 +1,60 @@
+name: qsounds_xpro
+description: QsoundsXpro — music practice for drummers and other musicians (stem separation, looper, pattern sequencer, groove library, practice tools). Developed by Qudroid Systems.
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: '^3.10.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # State, settings and licences (as in SoleXpro)
+  get: ^4.6.6
+  get_storage: ^2.1.1
+  crypto: ^3.0.6
+
+  # Local, offline-first data: patterns, grooves, loops, practice stats
+  sqflite: ^2.4.2+1
+  sqflite_common_ffi: ^2.4.0+3
+  path_provider: ^2.1.6
+
+  # Files and desktop windows
+  file_picker: ^13.4.1
+  window_manager: ^0.5.2
+  wakelock_plus: ^1.6.1
+
+  google_fonts: ^8.2.1
+  cupertino_icons: ^1.0.6
+
+  # Added with their features: the native audio engine, record (microphone), desktop_drop.
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.2
+
+flutter:
+  uses-material-design: true
+
+  fonts:
+    - family: Poppins
+      fonts:
+        - asset: assets/fonts/Poppins-Light.ttf
+          weight: 300
+        - asset: assets/fonts/Poppins-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Poppins-Italic.ttf
+          style: italic
+        - asset: assets/fonts/Poppins-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Poppins-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Poppins-Bold.ttf
+          weight: 700
+    - family: Coolvetica
+      fonts:
+        - asset: assets/fonts/coolvetica_regular.otf
+        - asset: assets/fonts/coolvetica_regular_italic.otf
+          style: italic

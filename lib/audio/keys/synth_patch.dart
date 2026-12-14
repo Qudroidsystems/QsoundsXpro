@@ -296,7 +296,11 @@ class LiveSettings {
     this.reverbMix = 0,
     this.tuningName,
     this.tuning,
-  })  : lfos = lfos ?? [LiveLfo(), LiveLfo(rate: 0.5)],
+    List<MsegPoint>? mseg,
+    this.msegLength = 1,
+    this.msegLoop = false,
+  })  : mseg = mseg ?? MsegPoint.shapes['Rise and fall']!(),
+        lfos = lfos ?? [LiveLfo(), LiveLfo(rate: 0.5)],
         mods = mods ?? List.generate(8, (_) => LiveMod());
 
   /// 0 low-pass 12 dB, 1 low-pass 24 dB, 2 high-pass, 3 band-pass, 4 notch.
@@ -327,6 +331,12 @@ class LiveSettings {
   String? tuningName;
   List<double>? tuning;
 
+  /// The drawn envelope (a mod source, "Drawn env"): points from x 0 to 1 across [msegLength]
+  /// seconds, values −1…1, joined by straight lines. Plays once and holds its end, or loops.
+  List<MsegPoint> mseg;
+  double msegLength;
+  bool msegLoop;
+
   static const filterTypes = ['LP 12', 'LP 24', 'HP', 'BP', 'Notch'];
 
   Map<String, dynamic> toJson() => {
@@ -355,6 +365,9 @@ class LiveSettings {
         'reverbSize': reverbSize,
         'reverbDamp': reverbDamp,
         'reverbMix': reverbMix,
+        'mseg': [for (final m in mseg) [m.x, m.y]],
+        'msegLength': msegLength,
+        'msegLoop': msegLoop,
         if (tuning != null) 'tuningName': tuningName,
         if (tuning != null) 'tuning': tuning,
       };
@@ -365,6 +378,10 @@ class LiveSettings {
     int i(String k, int def, int lo, int hi) => ((j[k] as num?)?.toInt() ?? def).clamp(lo, hi);
     final lfos = [for (final l in (j['lfos'] as List? ?? const [])) if (l is Map) LiveLfo.fromJson(l)];
     final mods = [for (final m in (j['mods'] as List? ?? const [])) m is Map ? LiveMod.fromJson(m) : LiveMod()];
+    final mseg = [
+      for (final m in (j['mseg'] as List? ?? const []))
+        if (m is List && m.length == 2) MsegPoint(((m[0] as num).toDouble()).clamp(0.0, 1.0), ((m[1] as num).toDouble()).clamp(-1.0, 1.0)),
+    ]..sort((a, b) => a.x.compareTo(b.x));
     final t = j['tuning'];
     final tuning = t is List && t.length == 128 ? [for (final x in t) (x as num).toDouble()] : null;
     return LiveSettings(
@@ -395,8 +412,30 @@ class LiveSettings {
       reverbMix: n('reverbMix', 0, 0, 1),
       tuningName: tuning == null ? null : '${j['tuningName'] ?? 'Tuning'}',
       tuning: tuning,
+      mseg: mseg.length >= 2 ? mseg.take(32).toList() : null,
+      msegLength: n('msegLength', 1, 0.02, 30),
+      msegLoop: j['msegLoop'] == true,
     );
   }
+}
+
+/// A point of the drawn envelope.
+class MsegPoint {
+  MsegPoint(this.x, this.y);
+
+  double x, y;
+
+  /// Starting shapes.
+  static final Map<String, List<MsegPoint> Function()> shapes = {
+    'Rise and fall': () => [MsegPoint(0, 0), MsegPoint(0.25, 1), MsegPoint(1, 0)],
+    'Ramp up': () => [MsegPoint(0, 0), MsegPoint(1, 1)],
+    'Ramp down': () => [MsegPoint(0, 1), MsegPoint(1, 0)],
+    'Triangle': () => [MsegPoint(0, -1), MsegPoint(0.5, 1), MsegPoint(1, -1)],
+    'Steps': () => [
+          for (var i = 0; i < 4; i++) ...[MsegPoint(i / 4, [0.0, 1.0, 0.5, -0.5][i]), MsegPoint((i + 1) / 4 - 0.001, [0.0, 1.0, 0.5, -0.5][i])],
+        ],
+    'Gate': () => [MsegPoint(0, 1), MsegPoint(0.45, 1), MsegPoint(0.5, 0), MsegPoint(0.95, 0), MsegPoint(1, 1)],
+  };
 }
 
 /// A low-frequency oscillator of the live engine.
@@ -431,7 +470,7 @@ class LiveMod {
 
   bool get used => source != 0 && destination != 0;
 
-  static const sources = ['—', 'LFO 1', 'LFO 2', 'Mod env', 'Velocity', 'Key', 'Mod wheel', 'Pressure', 'Slide', 'Random'];
+  static const sources = ['—', 'LFO 1', 'LFO 2', 'Mod env', 'Velocity', 'Key', 'Mod wheel', 'Pressure', 'Slide', 'Random', 'Drawn env'];
   static const destinations = ['—', 'Pitch', 'Osc 1 pitch', 'Osc 2 pitch', 'Osc 1 shape', 'Osc 2 shape', 'Osc 1 level', 'Osc 2 level', 'Cutoff', 'Resonance', 'Volume', 'Pan', 'LFO 1 rate', 'LFO 2 rate', 'Noise'];
 
   Map<String, dynamic> toJson() => {'src': source, 'dst': destination, 'amount': amount};

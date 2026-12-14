@@ -15,6 +15,7 @@ class QsSynthLib {
         _destroy = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_destroy'),
         _param = l.lookupFunction<Void Function(Int32, Int32, Float), void Function(int, int, double)>('qs_synth_param'),
         _mod = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32, Float), void Function(int, int, int, int, double)>('qs_synth_mod'),
+        _mseg = l.lookupFunction<Void Function(Int32, Pointer<Float>, Int32), void Function(int, Pointer<Float>, int)>('qs_synth_mseg'),
         _tuning = l.lookupFunction<Void Function(Int32, Pointer<Float>), void Function(int, Pointer<Float>)>('qs_synth_tuning'),
         _midi = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32), void Function(int, int, int, int)>('qs_synth_midi'),
         _allOff = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_all_notes_off'),
@@ -25,6 +26,7 @@ class QsSynthLib {
   final void Function(int) _destroy;
   final void Function(int, int, double) _param;
   final void Function(int, int, int, int, double) _mod;
+  final void Function(int, Pointer<Float>, int) _mseg;
   final void Function(int, Pointer<Float>) _tuning;
   final void Function(int, int, int, int) _midi;
   final void Function(int) _allOff;
@@ -80,6 +82,7 @@ const _filterOn = 40, _filterType = 41, _cutoff = 42, _resonance = 43, _keyTrack
 const _ampA = 50, _modA = 54;
 const _lfo = 60;
 const _delayTime = 70, _delayFb = 71, _delayMix = 72, _revSize = 73, _revDamp = 74, _revMix = 75;
+const _msegLength = 76, _msegLoop = 77;
 
 /// A synth patch played live by the native engine: every note filtered and modulated as it
 /// plays, with MPE (per-note bend, pressure and slide) and microtuning.
@@ -106,6 +109,7 @@ class LiveSynthInstrument extends KeysInstrument {
 
   double _layerVolume = 0.8;
   String? _tuningKey;
+  String? _msegKey;
 
   void _p(int id, double v) {
     if (!_gone) _lib._param(_id, id, v);
@@ -164,6 +168,20 @@ class LiveSynthInstrument extends KeysInstrument {
     _p(_revSize, l.reverbSize);
     _p(_revDamp, l.reverbDamp);
     _p(_revMix, l.reverbMix);
+    _p(_msegLength, l.msegLength);
+    _p(_msegLoop, l.msegLoop ? 1 : 0);
+    final pts = l.mseg.take(32).toList();
+    final msegKey = [for (final m in pts) '${m.x},${m.y}'].join(';');
+    if (msegKey != _msegKey && pts.length >= 2) {
+      _msegKey = msegKey;
+      final buf = malloc<Float>(pts.length * 2);
+      for (var k = 0; k < pts.length; k++) {
+        buf[k * 2] = pts[k].x;
+        buf[k * 2 + 1] = pts[k].y;
+      }
+      _lib._mseg(_id, buf, pts.length);
+      malloc.free(buf);
+    }
     final key = l.tuning == null ? '' : '${l.tuningName}${l.tuning!.first}${l.tuning!.last}';
     if (key != _tuningKey) {
       _tuningKey = key;

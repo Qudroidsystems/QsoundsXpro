@@ -165,6 +165,22 @@ class _SynthPanelState extends State<SynthPanel> {
           _slider('Sustain', l.modS, (v) => _edit((p) => p.live.modS = v), '${(l.modS * 100).round()}%'),
           _slider('Release', _logPos(l.modR, 0.01, 8), (v) => _edit((p) => p.live.modR = _logVal(v, 0.01, 8)), _secs(l.modR)),
         ]),
+        _card(w, 'Drawn envelope', Icons.draw_outlined, [
+          Text('Draw a shape, then pick "Drawn env" as a source in the mod matrix. Drag to add or move points, double-tap one to remove it.',
+              style: TextStyle(color: Qs.faint, fontSize: 11)),
+          const SizedBox(height: 6),
+          _MsegEditor(points: l.mseg, loop: l.msegLoop, onChanged: (pts) => _edit((p) => p.live.mseg = pts)),
+          const SizedBox(height: 6),
+          Wrap(spacing: 4, runSpacing: 4, children: [
+            for (final e in MsegPoint.shapes.entries) QsPill(e.key, dense: true, onTap: () => _edit((p) => p.live.mseg = e.value())),
+          ]),
+          const SizedBox(height: 4),
+          _slider('Length', _logPos(l.msegLength, 0.02, 30), (v) => _edit((p) => p.live.msegLength = _logVal(v, 0.02, 30)), _secs(l.msegLength)),
+          Row(children: [
+            Transform.scale(scale: 0.7, child: Switch(value: l.msegLoop, activeThumbColor: Qs.purple, onChanged: (v) => _edit((p) => p.live.msegLoop = v))),
+            Text(l.msegLoop ? 'Loops while the note sounds' : 'Plays once, then holds its end', style: Qs.small),
+          ]),
+        ]),
         for (var i = 0; i < 2; i++)
           _card(w, 'LFO ${i + 1}', Icons.waves, [
             _dropdown(LiveLfo.shapes, l.lfos[i].shape, (v) => _edit((p) => p.live.lfos[i].shape = v)),
@@ -344,4 +360,134 @@ class _EnvPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_EnvPainter old) => true;
+}
+
+/// Draws and edits the drawn envelope: drag to add or move a point, double-tap to remove one.
+class _MsegEditor extends StatefulWidget {
+  const _MsegEditor({required this.points, required this.loop, required this.onChanged});
+
+  final List<MsegPoint> points;
+  final bool loop;
+  final ValueChanged<List<MsegPoint>> onChanged;
+
+  @override
+  State<_MsegEditor> createState() => _MsegEditorState();
+}
+
+class _MsegEditorState extends State<_MsegEditor> {
+  static const _h = 110.0, _pad = 6.0;
+  int? _drag;
+
+  List<MsegPoint> get _pts => [for (final p in widget.points) MsegPoint(p.x, p.y)];
+
+  Offset _toPx(MsegPoint p, Size s) => Offset(_pad + p.x * (s.width - 2 * _pad), _pad + (1 - (p.y + 1) / 2) * (s.height - 2 * _pad));
+
+  MsegPoint _fromPx(Offset o, Size s) => MsegPoint(
+        ((o.dx - _pad) / (s.width - 2 * _pad)).clamp(0.0, 1.0),
+        (1 - (o.dy - _pad) / (s.height - 2 * _pad) * 2).clamp(-1.0, 1.0),
+      );
+
+  int? _near(Offset o, Size s) {
+    int? best;
+    var d = 16.0;
+    for (var i = 0; i < widget.points.length; i++) {
+      final e = (_toPx(widget.points[i], s) - o).distance;
+      if (e < d) {
+        d = e;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  void _move(int i, Offset o, Size s) {
+    final pts = _pts, q = _fromPx(o, s);
+    final last = pts.length - 1;
+    // The first and last points stay at the start and end; the others keep their order.
+    pts[i].x = i == 0 ? 0 : i == last ? 1 : q.x.clamp(pts[i - 1].x, pts[i + 1].x);
+    pts[i].y = (q.y.abs() < 0.04 ? 0.0 : q.y);
+    widget.onChanged(pts);
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+        final size = Size(box.maxWidth, _h);
+        return GestureDetector(
+          onPanStart: (d) {
+            var i = _near(d.localPosition, size);
+            if (i == null && widget.points.length < 32) {
+              final pts = _pts, q = _fromPx(d.localPosition, size);
+              i = pts.indexWhere((p) => p.x > q.x);
+              if (i <= 0) i = pts.length - 1;
+              pts.insert(i, q);
+              widget.onChanged(pts);
+            }
+            setState(() => _drag = i);
+          },
+          onPanUpdate: (d) {
+            if (_drag != null && _drag! < widget.points.length) _move(_drag!, d.localPosition, size);
+          },
+          onPanEnd: (_) => setState(() => _drag = null),
+          onDoubleTapDown: (d) {
+            final i = _near(d.localPosition, size);
+            if (i == null || i == 0 || i == widget.points.length - 1) return;
+            widget.onChanged(_pts..removeAt(i));
+          },
+          onDoubleTap: () {},
+          child: CustomPaint(
+            size: size,
+            painter: _MsegPainter(widget.points, _drag, widget.loop, _toPx, Qs.purple, Qs.line, Qs.faint),
+          ),
+        );
+      });
+}
+
+class _MsegPainter extends CustomPainter {
+  _MsegPainter(this.points, this.active, this.loop, this.toPx, this.color, this.grid, this.faint);
+
+  final List<MsegPoint> points;
+  final int? active;
+  final bool loop;
+  final Offset Function(MsegPoint, Size) toPx;
+  final Color color, grid, faint;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final r = RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(6));
+    canvas.drawRRect(r, Paint()..color = grid.withValues(alpha: 0.25));
+    final mid = toPx(MsegPoint(0, 0), size).dy;
+    final g = Paint()..color = grid;
+    canvas.drawLine(Offset(0, mid), Offset(size.width, mid), g);
+    for (var k = 1; k < 4; k++) {
+      final x = toPx(MsegPoint(k / 4, 0), size).dx;
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), g..color = grid.withValues(alpha: 0.5));
+    }
+    if (points.length < 2) return;
+    final path = Path()..moveTo(toPx(points.first, size).dx, toPx(points.first, size).dy);
+    for (final p in points.skip(1)) {
+      final o = toPx(p, size);
+      path.lineTo(o.dx, o.dy);
+    }
+    final fill = Path.from(path)
+      ..lineTo(toPx(points.last, size).dx, mid)
+      ..lineTo(toPx(points.first, size).dx, mid)
+      ..close();
+    canvas.drawPath(fill, Paint()..color = color.withValues(alpha: 0.15));
+    canvas.drawPath(path, Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2);
+    if (loop) {
+      final a = toPx(points.last, size), b = Offset(size.width - 2, toPx(points.first, size).dy);
+      canvas.drawLine(a, b, Paint()
+        ..color = faint
+        ..strokeWidth = 1);
+    }
+    for (var i = 0; i < points.length; i++) {
+      canvas.drawCircle(toPx(points[i], size), i == active ? 6 : 4, Paint()..color = i == active ? Colors.white : color);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_MsegPainter old) => true;
 }

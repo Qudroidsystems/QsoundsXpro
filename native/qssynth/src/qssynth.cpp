@@ -270,6 +270,7 @@ struct Voice {
 	float bright[2][kMaxUnison] = {};
 	float fmPhase[2][kMaxUnison] = {};
 	float lfoPhase[2] = {}, lfoPrev[2] = {}, lfoHold[2] = {};
+	float msegTime = 0;  // seconds since the note started
 	Svf f1L, f2L, f1R, f2R;
 	float noiseLp = 0;
 	float lastAmp = 0;
@@ -284,6 +285,12 @@ struct Synth {
 	std::atomic<bool> tuningDirty{false};
 	std::array<float, 128> pendingTuning{};
 	std::mutex tuningLock;
+
+	// The drawn envelope: points (x 0..1, y -1..1), handed over like the tuning.
+	struct Point { float x, y; };
+	std::vector<Point> mseg{{0, 0}, {0.25f, 1}, {1, 0}}, pendingMseg;
+	std::atomic<bool> msegDirty{false};
+	std::mutex msegLock;
 
 	std::mutex queueLock;
 	std::vector<Event> queue, work;
@@ -346,6 +353,7 @@ struct Synth {
 		s(QS_MOD_D, 0.5f);
 		s(QS_MOD_S, 0.f);
 		s(QS_MOD_R, 0.3f);
+		s(QS_MSEG_LENGTH, 1);
 		s(QS_LFO + QS_LFO_RATE, 2);
 		s(QS_LFO + 4 + QS_LFO_RATE, 0.5f);
 		s(QS_DELAY_TIME, 0.375f);
@@ -404,6 +412,7 @@ struct Synth {
 		v.target = static_cast<float>(note);
 		v.pitch = (glide && P(QS_GLIDE) > 0.0005f) ? from : v.target;
 		v.random = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+		v.msegTime = 0;
 		if (!keepPhase) {
 			for (int o = 0; o < 2; o++)
 				for (int u = 0; u < kMaxUnison; u++) {
@@ -561,6 +570,10 @@ struct Synth {
 			std::lock_guard<std::mutex> l(tuningLock);
 			tuning = pendingTuning;
 		}
+		if (msegDirty.exchange(false)) {
+			std::lock_guard<std::mutex> l(msegLock);
+			mseg.swap(pendingMseg);
+		}
 		std::array<Mod, QS_MOD_SLOTS> m;
 		{
 			std::lock_guard<std::mutex> l(modLock);
@@ -618,6 +631,21 @@ struct Synth {
 		}
 	}
 
+	// The drawn envelope's value [t] seconds into a note.
+	float msegAt(float t) const
+	{
+		const float len = std::clamp(P(QS_MSEG_LENGTH), 0.02f, 30.f);
+		float x = t / len;
+		if (P(QS_MSEG_LOOP) > 0.5f) x -= std::floor(x);
+		if (mseg.empty()) return 0;
+		if (x <= mseg.front().x) return mseg.front().y;
+		for (size_t i = 1; i < mseg.size(); i++) {
+			const Point a = mseg[i - 1], b = mseg[i];
+			if (x <= b.x) return b.x - a.x < 1e-6f ? b.y : a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+		}
+		return mseg.back().y;
+	}
+
 	void renderVoice(Voice& v, const std::array<Mod, QS_MOD_SLOTS>& m, const float glfo[2], bool mpe, float* outL, float* outR, int n)
 	{
 		const float fr = static_cast<float>(rate);
@@ -642,6 +670,8 @@ struct Synth {
 		src[QS_SRC_PRESSURE] = chPressure[v.channel & 15];
 		src[QS_SRC_SLIDE] = chSlide[v.channel & 15];
 		src[QS_SRC_RANDOM] = v.random;
+		src[QS_SRC_MSEG] = msegAt(v.msegTime);
+		v.msegTime += n / fr;
 		float dst[QS_DST_COUNT] = {};
 		for (const auto& mod : m)
 			if (mod.src > 0 && mod.src < QS_SRC_COUNT && mod.dst > 0 && mod.dst < QS_DST_COUNT) dst[mod.dst] += src[mod.src] * mod.amount;
@@ -939,6 +969,24 @@ void qs_synth_mod(int id, int slot, int source, int destination, float amount)
 	if (!s || slot < 0 || slot >= QS_MOD_SLOTS) return;
 	std::lock_guard<std::mutex> m(s->modLock);
 	s->mods[slot] = {std::clamp(source, 0, QS_SRC_COUNT - 1), std::clamp(destination, 0, QS_DST_COUNT - 1), std::isfinite(amount) ? std::clamp(amount, -1.f, 1.f) : 0.f};
+}
+
+void qs_synth_mseg(int id, const float* xy, int count)
+{
+	std::lock_guard<std::mutex> l(g_lock);
+	auto* s = find(id);
+	if (!s || !xy || count < 2) return;
+	std::vector<Synth::Point> pts;
+	float lastX = 0;
+	for (int i = 0; i < std::min(count, QS_MSEG_POINTS); i++) {
+		const float x = std::isfinite(xy[i * 2]) ? std::clamp(xy[i * 2], lastX, 1.f) : lastX;
+		const float y = std::isfinite(xy[i * 2 + 1]) ? std::clamp(xy[i * 2 + 1], -1.f, 1.f) : 0.f;
+		pts.push_back({x, y});
+		lastX = x;
+	}
+	std::lock_guard<std::mutex> m(s->msegLock);
+	s->pendingMseg = std::move(pts);
+	s->msegDirty.store(true);
 }
 
 void qs_synth_tuning(int id, const float* hz)

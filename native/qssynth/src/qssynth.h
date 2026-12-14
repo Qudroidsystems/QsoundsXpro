@@ -53,13 +53,17 @@ enum {
 	QS_DELAY_TIME = 70, QS_DELAY_FEEDBACK = 71, QS_DELAY_MIX = 72,
 	QS_REVERB_SIZE = 73, QS_REVERB_DAMP = 74, QS_REVERB_MIX = 75,
 
+	/* The drawn envelope (qs_synth_mseg): its length in seconds (0.02..30) and whether it loops
+	   (0 plays once and holds its last point, 1 loops from start to end while the note sounds). */
+	QS_MSEG_LENGTH = 76, QS_MSEG_LOOP = 77,
+
 	QS_PARAM_COUNT = 80
 };
 
 /* Modulation sources and destinations (qs_synth_mod). */
 enum {
 	QS_SRC_NONE = 0, QS_SRC_LFO1, QS_SRC_LFO2, QS_SRC_MODENV, QS_SRC_VELOCITY, QS_SRC_KEY,
-	QS_SRC_MODWHEEL, QS_SRC_PRESSURE, QS_SRC_SLIDE, QS_SRC_RANDOM, QS_SRC_COUNT
+	QS_SRC_MODWHEEL, QS_SRC_PRESSURE, QS_SRC_SLIDE, QS_SRC_RANDOM, QS_SRC_MSEG, QS_SRC_COUNT
 };
 enum {
 	QS_DST_NONE = 0, QS_DST_PITCH /* ±24 semitones at amount 1 */, QS_DST_OSC1_PITCH, QS_DST_OSC2_PITCH,
@@ -79,6 +83,11 @@ QS_API void qs_synth_destroy(int instance);
 
 QS_API void qs_synth_param(int instance, int id, float value);
 QS_API void qs_synth_mod(int instance, int slot, int source, int destination, float amount);
+
+/* The drawn envelope (multi-segment, a mod source): [count] points (2..QS_MSEG_POINTS) as x, y
+   pairs; x is the time (0..1 of QS_MSEG_LENGTH, rising), y the value (-1..1). Straight lines join them. */
+#define QS_MSEG_POINTS 32
+QS_API void qs_synth_mseg(int instance, const float* xy, int count);
 
 /* 128 frequencies (Hz), one per MIDI note; null for equal temperament at A4 = 440 Hz. */
 QS_API void qs_synth_tuning(int instance, const float* hz);

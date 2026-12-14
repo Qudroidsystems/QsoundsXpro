@@ -189,6 +189,25 @@ int main()
 		CHECK(hi / lo > 2.5, "LFO vibrato too small: %.1f..%.1f", lo, hi);
 		qs_synth_destroy(s);
 	}
+	{  // Drawn envelope → volume: silent, then loud, then silent, as drawn; looping repeats it.
+		for (int loop = 0; loop < 2; loop++) {
+			const int s = sine();
+			const float pts[] = {0, -1, 0.4f, -1, 0.5f, 0, 0.9f, 0, 1, -1};
+			qs_synth_mseg(s, pts, 5);
+			qs_synth_param(s, QS_MSEG_LENGTH, 1);
+			qs_synth_param(s, QS_MSEG_LOOP, static_cast<float>(loop));
+			qs_synth_mod(s, 0, QS_SRC_MSEG, QS_DST_AMP, 1);
+			qs_synth_midi(s, 0x90, 69, 100);
+			std::vector<double> lv;
+			for (int i = 0; i < 16; i++) lv.push_back(rms(render(s, 0.1)));
+			// 0..0.4 s quiet, 0.5..0.9 s loud, after 1 s: quiet (held) or the shape again (loop).
+			CHECK(lv[1] < lv[6] * 0.2, "drawn envelope start not quiet: %.4f vs %.4f", lv[1], lv[6]);
+			CHECK(lv[6] > 0.01, "drawn envelope middle silent");
+			if (loop) CHECK(lv[16 - 1] > lv[6] * 0.5 && lv[11] < lv[6] * 0.2, "drawn envelope does not loop: %.4f %.4f", lv[11], lv[15]);
+			else CHECK(lv[15] < lv[6] * 0.2, "drawn envelope does not hold its end: %.4f", lv[15]);
+			qs_synth_destroy(s);
+		}
+	}
 	{  // Every wave, filter type and effect, with unison and modulation: clean output.
 		for (int wave = 0; wave < 6; wave++)
 			for (int ft = 0; ft < 5; ft++) {

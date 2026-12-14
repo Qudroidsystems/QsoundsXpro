@@ -40,11 +40,17 @@ void main() {
       ..live.mods[3] = LiveMod(source: 1, destination: 8, amount: -0.4)
       ..live.lfos[1].retrigger = true
       ..live.tuning = Tuning.equal(a4: 432)
-      ..live.tuningName = '432';
+      ..live.tuningName = '432'
+      ..live.mseg = MsegPoint.shapes['Steps']!()
+      ..live.msegLength = 2.5
+      ..live.msegLoop = true;
     final back = SynthPatch.fromJson(p.toJson());
     expect(back.toJson(), p.toJson());
     expect(back.live.mods[3].amount, -0.4);
     expect(back.live.mods[0].used, isFalse);
+    expect(back.live.mseg.length, 8);
+    expect(back.live.msegLoop, isTrue);
+    expect(LiveMod.sources.last, 'Drawn env');
     // The rendered sound does not change with live settings.
     expect(p.soundJson().containsKey('live'), isFalse);
   });
@@ -52,7 +58,9 @@ void main() {
   final lib = QsSynthLib.instance;
   test('the live engine library loads and plays every factory patch', () async {
     for (final p in SynthPatch.factoryPatches) {
-      final i = LiveSynthInstrument.create(p..liveOn = true);
+      final i = LiveSynthInstrument.create(p
+        ..liveOn = true
+        ..live.mods[0] = LiveMod(source: LiveMod.sources.length - 1, destination: 8, amount: 0.5));
       i.volume = 0; // silent: this only checks the calls
       i.noteOnCh(1, 60, 100);
       i.pressureCh(1, 90);

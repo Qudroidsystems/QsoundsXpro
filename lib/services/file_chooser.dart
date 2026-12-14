@@ -46,6 +46,33 @@ class FileChooser {
     return [copy.path];
   }
 
+  /// Audio files a user can pick.
+  static const audioExtensions = ['wav', 'mp3', 'aif', 'aiff', 'flac', 'ogg', 'm4a', 'aac'];
+
+  /// A folder on the computer (desktop), or null when cancelled.
+  static Future<String?> pickFolder({required String prompt}) async {
+    final safe = prompt.replaceAll('"', "'");
+    ProcessResult r;
+    if (Platform.isMacOS) {
+      r = await Process.run('/usr/bin/osascript', ['-e', 'POSIX path of (choose folder with prompt "$safe")']);
+      if (r.exitCode != 0) {
+        if ('${r.stderr}'.contains('-128')) return null;
+        throw Exception('The folder window could not open: ${'${r.stderr}'.trim()}');
+      }
+    } else if (Platform.isWindows) {
+      r = await Process.run('powershell', [
+        '-NoProfile',
+        '-Command',
+        'Add-Type -AssemblyName System.Windows.Forms; \$d = New-Object System.Windows.Forms.FolderBrowserDialog; \$d.Description = "$safe"; if (\$d.ShowDialog() -eq "OK") { \$d.SelectedPath }',
+      ]);
+    } else {
+      r = await Process.run('zenity', ['--file-selection', '--directory', '--title=$safe']);
+    }
+    final path = '${r.stdout}'.trim();
+    if (path.isEmpty) return null;
+    return path.length > 1 && path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+  }
+
   static Future<List<String>> _pickMacPaths(List<String> extensions, String prompt, {required bool multiple}) async {
     final types = extensions.map((e) => '"${e.replaceAll('"', '')}"').join(', ');
     final safePrompt = prompt.replaceAll('"', "'");

@@ -1,33 +1,51 @@
-# QsoundsXpro
 
-Music practice for drummers and other musicians, by **Qudroid Systems**:
-stem separation, song looper, pattern sequencer, groove library and practice tools.
+## Looks, motion and panels
 
-Runs on iPhone, iPad, Android phones and tablets, macOS and Windows. Works offline first; signing in adds
-stem separation, sync across devices and the online groove library. The server is the **Qsounds** Laravel app.
+- Ten looks in Account › Appearance: QsoundsXpro Dark/Light, Apple Dark/Light (system font, iOS colours),
+  Midnight Studio, Graphite, Lagos Sunset, Forest, Neon Night, High Contrast. Motion: Full, Fast or Off.
+- Colours come from `lib/ui/tokens.dart` (`Qs.*`, one `QsPalette` per look); `lib/ui/qs_theme.dart` builds the
+  Material theme from the same palette.
+- Panels that can be shown or hidden (the "Panels" menu in the top bar): `lib/ui/dock.dart`.
+- The animated start screen (with "Developed by Qudroid Systems") starts the services: `lib/services/boot.dart`.
 
-## Run
+## Recorder
 
-```bash
-cd ~/StudioProjects/QsoundsXpro
-flutter pub get
-flutter run -d macos          # or an iPhone, Android device, Windows
-flutter test
-```
+Record from the microphone (44.1 kHz WAV), then edit: select, cut, copy, paste, delete, trim, silence, fade in/out,
+normalize, amplify, noise gate, change speed, reverse, insert silence, trim silence, undo/redo, export.
+Smart tools: find the tempo, check the timing against a grid (score, early/late histogram, markers on the waveform),
+turn a drum take into a sequencer pattern (beta).
 
-A debug build talks to the Qsounds server in XAMPP (`http://localhost/Qsounds/public`, or `10.0.2.2` from the
-Android emulator). Point it elsewhere with `--dart-define=QSOUNDS_API=https://…`.
+## AI (needs the server's ANTHROPIC_API_KEY)
 
-## Layout
+- Sequencer › ✨: describe a groove, get a pattern.
+- Recorder › Check my timing › Ask the AI coach.
 
-- `lib/core/`: config, settings (`Store`), the six looks (`Cockpit`), fonts, Ed25519 for licences
-- `lib/controllers/account.dart`: sign-in that keeps working offline
-- `lib/services/`: `CloudApi` (the server's JSON envelope), licence and trial (desktop), crash log, quit guard, file chooser
-- `lib/widgets/`: shared console widgets (panels, buttons, glass, toasts, menus)
-- `lib/screens/`: home (rail on tablets and desktops, bottom bar on phones) and account
+## Sign in with Google / Apple
 
-Reused from SoleXpro: theme system, widgets, API client, account, licence, crash log and quit guard.
+- Google: create OAuth client ids (iOS, Android, Web) in Google Cloud, then build with
+  `--dart-define=GOOGLE_CLIENT_ID=<iOS/macOS client id> --dart-define=GOOGLE_SERVER_CLIENT_ID=<web client id>`.
+  iOS/macOS also need the reversed client id as a URL scheme in Info.plist (see the google_sign_in package docs).
+  Put all the client ids in the server's `GOOGLE_CLIENT_IDS`.
+- Apple: turn on "Sign in with Apple" for the app id in the Apple Developer account and add the capability in Xcode
+  (iOS and macOS Runner targets). The button shows on iPhone, iPad and Mac.
 
-## Still to replace
 
-- App icons and launch screens in `android/`, `ios/`, `macos/`, `windows/` still show the old artwork.
+## Keys: sounds for keyboard players
+
+The **Keys** view plays a MIDI keyboard (or the on-screen keys, or A–L on the computer keyboard)
+through up to four layers, with splits, transposition, sustain and saved sets that Live Loops
+scenes can switch.
+
+Sounds:
+- **Built in** (every device): electric and stage piano, organs, strings, pad, choir, synth bass, bells.
+- **SoundFonts (.sf2)** (every device): add files under Keys › SoundFonts.
+- **Audio Units** (Mac, iPad, iPhone): Keys › Plug-ins › Find my plug-ins. Hosted with AVAudioEngine
+  in `macos/Runner/MainFlutterWindow.swift` and `ios/Runner/AppDelegate.swift`.
+- **VST3** (Windows, Mac): hosted by the `native/qsvst3` library (VST3 SDK 3.8, MIT; miniaudio).
+  - Windows: built automatically by `flutter build windows` (needs Git; CMake fetches the SDK).
+  - Mac: run `native/qsvst3/build_mac.sh` once (needs CMake: `brew install cmake`). It installs
+    `libqsvst3.dylib` in `~/Library/Application Support/QsoundsXpro/`. For a release, copy it into
+    the app bundle's `Contents/Frameworks/`.
+
+MIDI devices are routed in Drum Kit › MIDI devices: **Auto** sends channel 10 to the drums and every
+other channel to Keys; each device can also be set to Drums, Keys or Live Loops.

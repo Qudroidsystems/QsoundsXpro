@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
+import 'package:google_sign_in/google_sign_in.dart';
+import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 import 'package:get_storage/get_storage.dart';
 
 import '../core/config.dart';
@@ -88,6 +91,44 @@ class Account extends GetxService {
 
   Future<void> signIn(String email, String password) async {
     final r = await CloudApi(server).post('/auth/login', {'email': email, 'password': password, ..._device()});
+    _saveSession(r.map);
+  }
+
+  // ------------------------------------------------------------------ Google and Apple
+
+  /// Google: the Google account picker, then the server checks Google's signed token and signs
+  /// in (or creates the account). Set the client ids when building (see README).
+  Future<void> signInWithGoogle() async {
+    final g = GoogleSignIn.instance;
+    if (!_googleReady) {
+      await g.initialize(
+        clientId: AppConfig.googleClientId.isEmpty ? null : AppConfig.googleClientId,
+        serverClientId: AppConfig.googleServerClientId.isEmpty ? null : AppConfig.googleServerClientId,
+      );
+      _googleReady = true;
+    }
+    final acc = await g.authenticate();
+    final token = acc.authentication.idToken;
+    if (token == null) throw const CloudError(0, 'google', 'Google did not return a sign-in token.');
+    await _social('google', token, name: acc.displayName);
+  }
+
+  bool _googleReady = false;
+
+  /// Apple: Sign in with Apple (iPhone, iPad, Mac). Apple gives the name only the first time.
+  Future<void> signInWithApple() async {
+    final c = await SignInWithApple.getAppleIDCredential(scopes: [AppleIDAuthorizationScopes.email, AppleIDAuthorizationScopes.fullName]);
+    final token = c.identityToken;
+    if (token == null) throw const CloudError(0, 'apple', 'Apple did not return a sign-in token.');
+    final name = [c.givenName, c.familyName].whereType<String>().join(' ').trim();
+    await _social('apple', token, name: name.isEmpty ? null : name);
+  }
+
+  /// Whether Sign in with Apple can be offered on this device.
+  static bool get appleAvailable => !kIsWeb && (Platform.isIOS || Platform.isMacOS);
+
+  Future<void> _social(String provider, String idToken, {String? name}) async {
+    final r = await CloudApi(server).post('/auth/social', {'provider': provider, 'id_token': idToken, if (name != null) 'name': name, ..._device()});
     _saveSession(r.map);
   }
 

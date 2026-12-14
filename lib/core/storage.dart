@@ -9,9 +9,34 @@ class Store {
 
   // ---- Appearance (Settings › Appearance)
 
-  /// The look: studio-dark (default) | studio-light | cockpit-dark | cockpit-light | apple-dark | apple-light.
-  static String get themeName => _box.read<String>('theme_name') ?? 'studio-dark';
+  /// The look: qsounds (default) | studio-dark | studio-light | cockpit-dark | cockpit-light | apple-dark | apple-light.
+  static String get themeName {
+    final v = _box.read<String>('theme_name') ?? 'pro-studio';
+    // Names from earlier versions.
+    return switch (v) { 'qsounds' || 'studio-dark' || 'cockpit-dark' => 'qsounds-dark', 'studio-light' || 'cockpit-light' => 'qsounds-light', _ => v };
+  }
   static Future<void> setThemeName(String v) => _box.write('theme_name', v);
+
+  /// Interface size: 'compact' (0.8), 'standard' (0.9) or 'large' (1.0). Computers and tablets
+  /// start compact, phones standard.
+  static String get uiSize => _box.read<String>('ui_size') ?? 'auto';
+  static Future<void> setUiSize(String v) => _box.write('ui_size', v);
+
+  /// How much the interface is scaled for a screen [shortestSide] logical pixels across.
+  static double uiScaleFor(double shortestSide) => switch (uiSize) {
+        'compact' => 0.8,
+        'standard' => 0.9,
+        'large' => 1.0,
+        _ => shortestSide >= 600 ? 0.82 : 1.0,
+      };
+
+  /// Computers and tablets: 'pro' (one studio window with docks) or 'tabs' (one section at a time).
+  static String get layout => _box.read<String>('ui_layout') ?? 'pro';
+  static Future<void> setLayout(String v) => _box.write('ui_layout', v);
+
+  /// The Pro window's main area: tracks | sequencer | stems | recorder | practice | sounds.
+  static String get workspace => _box.read<String>('ui_workspace') ?? 'tracks';
+  static Future<void> setWorkspace(String v) => _box.write('ui_workspace', v);
 
   /// 'solid' or 'glass' (frosted, see-through panels and buttons).
   static String get uiStyle => _box.read<String>('ui_style') ?? 'solid';

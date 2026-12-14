@@ -6,7 +6,10 @@ import '../../controllers/account.dart';
 import '../../core/cockpit.dart';
 import '../../core/config.dart';
 import '../../core/storage.dart';
+import '../../ui/tokens.dart';
+import '../../ui/widgets.dart';
 import '../../widgets/cockpit_widgets.dart';
+import '../home_screen.dart';
 import 'sign_in_screen.dart';
 
 /// Account and app settings: who is signed in, the look, and sign out.
@@ -49,21 +52,120 @@ class AccountScreen extends StatelessWidget {
         const SizedBox(height: 16),
         CPanel(
           title: 'Appearance',
-          child: Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final e in Cockpit.themeNames.entries)
-              ChoiceChip(
-                label: Text(e.value),
-                selected: Store.themeName == e.key,
-                onSelected: (_) async {
-                  await Store.setThemeName(e.key);
-                  QsoundsApp.restyle();
-                },
-              ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Wrap(spacing: 12, runSpacing: 12, children: [
+              for (final t in QsThemes.all) _ThemeSwatch(theme: t),
+            ]),
+            const SizedBox(height: 16),
+            Text('Interface size', style: TextStyle(color: c.muted)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, children: [
+              for (final m in const {'auto': 'Automatic', 'compact': 'Compact', 'standard': 'Standard', 'large': 'Large'}.entries)
+                ChoiceChip(
+                  label: Text(m.value),
+                  selected: Store.uiSize == m.key,
+                  onSelected: (_) async {
+                    await Store.setUiSize(m.key);
+                    QsoundsApp.restyle();
+                  },
+                ),
+            ]),
+            if (MediaQuery.sizeOf(context).width >= 900) ...[
+              const SizedBox(height: 16),
+              Text('Window layout', style: TextStyle(color: c.muted)),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, children: [
+                for (final m in const {'pro': 'Pro studio (docked panels)', 'tabs': 'Sections in tabs'}.entries)
+                  ChoiceChip(
+                    label: Text(m.value),
+                    selected: Store.layout == m.key,
+                    onSelected: (_) async {
+                      await Store.setLayout(m.key);
+                      HomeScreen.layout.value = m.key;
+                    },
+                  ),
+              ]),
+            ],
+            const SizedBox(height: 16),
+            Text('Motion', style: TextStyle(color: c.muted)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, children: [
+              for (final m in const {'full': 'Full', 'fast': 'Fast', 'off': 'Off'}.entries)
+                ChoiceChip(
+                  label: Text(m.value),
+                  selected: Store.motion == m.key,
+                  onSelected: (_) async {
+                    await Store.setMotion(m.key);
+                    QsoundsApp.restyle();
+                  },
+                ),
+            ]),
           ]),
         ),
         const SizedBox(height: 16),
-        Center(child: Text('${AppConfig.appName} ${AppConfig.version} · ${AppConfig.vendor}', style: TextStyle(color: c.muted, fontSize: 12))),
+        Center(
+          child: Column(children: [
+            Image.asset('assets/logos/qsounds_icon.png', width: 48, height: 48),
+            const SizedBox(height: 8),
+            Text('${AppConfig.appName} ${AppConfig.version}', style: TextStyle(color: c.text, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 2),
+            Text('Developed by Qudroid Systems', style: TextStyle(color: c.muted, fontSize: 12, letterSpacing: 0.5)),
+          ]),
+        ),
       ]);
     });
+  }
+}
+
+
+/// A small preview of a look: its background, panel and accent. Tap to use it.
+class _ThemeSwatch extends StatelessWidget {
+  const _ThemeSwatch({required this.theme});
+
+  final QsPalette theme;
+
+  @override
+  Widget build(BuildContext context) {
+    final on = Store.themeName == theme.id;
+    final t = theme;
+    return QsPressable(
+      onTap: () async {
+        await Store.setThemeName(t.id);
+        QsoundsApp.restyle();
+      },
+      child: AnimatedContainer(
+        duration: QsMotion.d(220),
+        width: 132,
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: t.panel,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: on ? t.accent : t.line, width: on ? 2.5 : 1),
+          boxShadow: on ? [BoxShadow(color: t.accent.withValues(alpha: 0.35), blurRadius: 14)] : null,
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Container(
+            height: 54,
+            decoration: BoxDecoration(color: t.bg, borderRadius: BorderRadius.circular(8)),
+            padding: const EdgeInsets.all(6),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+              for (final h in const [0.4, 0.8, 0.55, 1.0, 0.65, 0.3])
+                Expanded(
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                    height: 40 * h,
+                    decoration: BoxDecoration(color: h > 0.7 ? t.accent : t.green, borderRadius: BorderRadius.circular(2)),
+                  ),
+                ),
+            ]),
+          ),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: Text(t.name, overflow: TextOverflow.ellipsis, style: TextStyle(color: t.text, fontSize: 12, fontWeight: FontWeight.w600))),
+            if (on) Icon(Icons.check_circle, size: 16, color: t.accent),
+          ]),
+        ]),
+      ),
+    );
   }
 }

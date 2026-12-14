@@ -16,13 +16,15 @@ class AppConfig {
   static const String version = '0.1.0';
 
   /// The Qsounds server (the Laravel app). Set when building:
-  ///   --dart-define=QSOUNDS_API=https://api.qsounds.app
+  ///   --dart-define=QSOUNDS_API=https://qsounds.qudroids.com
+  /// A release build without it uses https://qsounds.qudroids.com.
   /// A debug build without it talks to the XAMPP copy on this computer.
   static const String _apiDefine = String.fromEnvironment('QSOUNDS_API');
+  static const String releaseServer = 'https://qsounds.qudroids.com';
 
   static String get serverUrl {
     if (_apiDefine.isNotEmpty) return _apiDefine;
-    if (kReleaseMode) return 'https://api.qsounds.app';
+    if (kReleaseMode) return releaseServer;
     // The Android emulator reaches the computer's localhost at 10.0.2.2.
     final host = !kIsWeb && Platform.isAndroid ? '10.0.2.2' : 'localhost';
     return 'http://$host/Qsounds/public';
@@ -34,6 +36,11 @@ class AppConfig {
 
   /// The licence website's public key. Only that website can make licences this app accepts.
   static const String licensePublicKey = String.fromEnvironment('QSOUNDS_PUBLIC_KEY');
+
+  /// Google sign-in: the OAuth client id for iOS / macOS, and the web ("server") client id the
+  /// server checks tokens against. --dart-define=GOOGLE_CLIENT_ID=… --dart-define=GOOGLE_SERVER_CLIENT_ID=…
+  static const String googleClientId = String.fromEnvironment('GOOGLE_CLIENT_ID');
+  static const String googleServerClientId = String.fromEnvironment('GOOGLE_SERVER_CLIENT_ID');
 
   static bool get isDesktop => !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
   static bool get isMobile => !kIsWeb && (Platform.isIOS || Platform.isAndroid);

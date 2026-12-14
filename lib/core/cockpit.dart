@@ -102,6 +102,23 @@ class Cockpit extends ThemeExtension<Cockpit> {
     brandColor: Color(0xFF6E7BFF),
   );
 
+  /// QsoundsXpro (the default): deep violet-navy studio surfaces with a purple brand colour.
+  static const qsounds = Cockpit(
+    bg: Color(0xFF0D0C15),
+    panel: Color(0xFF14131E),
+    bezel: Color(0xFF1B1A28),
+    line: Color(0xFF2B2940),
+    text: Color(0xFFEDEBF7),
+    muted: Color(0xFF8D89A6),
+    amber: Color(0xFFFF8A3D),
+    green: Color(0xFF3EE07A),
+    cyan: Color(0xFF38C8FF),
+    red: Color(0xFFFF5A6A),
+    isDark: true,
+    radius: 10,
+    brandColor: Color(0xFF7C5CFF),
+  );
+
   /// Cockpit: the instrument-panel look, dark.
   static const dark = Cockpit(
     bg: Color(0xFF0A0E13),
@@ -185,6 +202,7 @@ class Cockpit extends ThemeExtension<Cockpit> {
 
   /// The looks offered in the console's theme menu.
   static const themeNames = {
+    'qsounds': 'QsoundsXpro',
     'studio-dark': 'Studio · Dark',
     'studio-light': 'Studio · Light',
     'cockpit-dark': 'Cockpit · Dark',
@@ -194,15 +212,17 @@ class Cockpit extends ThemeExtension<Cockpit> {
   };
 
   static Cockpit byName(String name) => switch (name) {
+        'qsounds' => qsounds,
         'studio-light' => studioLight,
         'cockpit-dark' => dark,
         'cockpit-light' => light,
         'apple-light' => appleLight,
         'apple-dark' => appleDark,
-        _ => studioDark,
+        'studio-dark' => studioDark,
+        _ => qsounds,
       };
 
-  static Cockpit of(BuildContext context) => Theme.of(context).extension<Cockpit>() ?? studioDark;
+  static Cockpit of(BuildContext context) => Theme.of(context).extension<Cockpit>() ?? qsounds;
 
   /// Timer colour for the time left: green, then amber, then red.
   Color forRemaining(double secondsLeft, int warnAt, int dangerAt) =>

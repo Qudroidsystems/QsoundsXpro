@@ -1,16 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
-import 'core/cockpit.dart';
 import 'core/config.dart';
 import 'core/storage.dart';
-import 'screens/home_screen.dart';
+import 'screens/boot_screen.dart';
+import 'ui/qs_theme.dart';
+import 'ui/scale.dart';
+import 'ui/tokens.dart';
 
-/// The app shell: theme (one of the six looks) and the home screen.
+/// The app: the chosen look, and the animated start (the boot screen hands over to home).
 class QsoundsApp extends StatefulWidget {
   const QsoundsApp({super.key});
 
-  /// Rebuild with a new look (Settings › Appearance).
+  /// Redraws everything in the look saved in Settings › Appearance.
   static void restyle() => _QsoundsAppState._current?._restyle();
 
   @override
@@ -24,6 +26,7 @@ class _QsoundsAppState extends State<QsoundsApp> {
   void initState() {
     super.initState();
     _current = this;
+    Qs.p = QsThemes.byId(Store.themeName);
   }
 
   @override
@@ -32,15 +35,18 @@ class _QsoundsAppState extends State<QsoundsApp> {
     super.dispose();
   }
 
-  void _restyle() => setState(() {});
+  void _restyle() => setState(() => Qs.p = QsThemes.byId(Store.themeName));
 
   @override
   Widget build(BuildContext context) {
     return GetMaterialApp(
       title: AppConfig.appName,
       debugShowCheckedModeBanner: false,
-      theme: Cockpit.themeNamed(Store.themeName),
-      home: const HomeScreen(),
+      theme: QsTheme.build(Qs.p),
+      // Settings › Appearance › Interface size: the whole app is drawn smaller or larger.
+      builder: (context, child) => QsScaled(child: child ?? const SizedBox.shrink()),
+      // The look is read from Qs everywhere: a new key redraws the whole tree in the new colours.
+      home: KeyedSubtree(key: ValueKey(Qs.p.id), child: const BootScreen()),
     );
   }
 }

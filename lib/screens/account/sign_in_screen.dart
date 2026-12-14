@@ -83,6 +83,26 @@ class _SignInScreenState extends State<SignInScreen> {
     }
   }
 
+  /// Google / Apple: the account is created on the first sign-in.
+  Future<void> _social(Future<void> Function() go) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await go();
+      Get.back();
+    } on CloudError catch (e) {
+      setState(() => _error = e.message);
+    } catch (e) {
+      // Cancelled by the user, or the platform said no.
+      final msg = '$e';
+      if (!msg.toLowerCase().contains('cancel')) setState(() => _error = 'Sign-in did not finish: $msg');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   String? _serverError(String field) => _fieldErrors[field]?.firstOrNull;
 
   @override
@@ -113,6 +133,29 @@ class _SignInScreenState extends State<SignInScreen> {
             child: ListView(padding: const EdgeInsets.all(20), shrinkWrap: true, children: [
               Text('${AppConfig.appName} account', style: TextStyle(color: c.muted)),
               const SizedBox(height: 16),
+              if (_mode == _Mode.signIn || _mode == _Mode.register) ...[
+                _SocialButton(
+                  label: 'Continue with Google',
+                  icon: const _GoogleMark(),
+                  onTap: _busy ? null : () => _social(Account.to.signInWithGoogle),
+                ),
+                if (Account.appleAvailable) ...[
+                  const SizedBox(height: 10),
+                  _SocialButton(
+                    label: 'Continue with Apple',
+                    icon: Icon(Icons.apple, color: c.isDark ? Colors.black : Colors.white, size: 22),
+                    dark: !c.isDark,
+                    onTap: _busy ? null : () => _social(Account.to.signInWithApple),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                Row(children: [
+                  Expanded(child: Divider(color: c.line)),
+                  Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('or with e-mail', style: TextStyle(color: c.muted, fontSize: 12))),
+                  Expanded(child: Divider(color: c.line)),
+                ]),
+                const SizedBox(height: 16),
+              ],
               if (_note != null) ...[
                 Text(_note!, style: TextStyle(color: c.green)),
                 const SizedBox(height: 12),
@@ -186,4 +229,66 @@ class _SignInScreenState extends State<SignInScreen> {
       ),
     );
   }
+}
+
+
+/// A full-width "Continue with …" button.
+class _SocialButton extends StatelessWidget {
+  const _SocialButton({required this.label, required this.icon, required this.onTap, this.dark = false});
+
+  final String label;
+  final Widget icon;
+  final VoidCallback? onTap;
+
+  /// Apple's black button (on light looks); otherwise a white button.
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        height: 48,
+        child: Material(
+          color: dark ? Colors.black : Colors.white,
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: onTap,
+            child: Container(
+              decoration: BoxDecoration(borderRadius: BorderRadius.circular(10), border: Border.all(color: const Color(0x22000000))),
+              child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                icon,
+                const SizedBox(width: 12),
+                Text(label, style: TextStyle(color: dark ? Colors.white : const Color(0xFF1F1F1F), fontSize: 15, fontWeight: FontWeight.w600)),
+              ]),
+            ),
+          ),
+        ),
+      );
+}
+
+/// The Google "G", drawn (four coloured arcs).
+class _GoogleMark extends StatelessWidget {
+  const _GoogleMark();
+
+  @override
+  Widget build(BuildContext context) => SizedBox(width: 20, height: 20, child: CustomPaint(painter: _GPainter()));
+}
+
+class _GPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size s) {
+    final r = Rect.fromLTWH(2, 2, s.width - 4, s.height - 4);
+    Paint p(Color c) => Paint()
+      ..color = c
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.4;
+    const d = 3.14159265 / 180;
+    canvas.drawArc(r, -40 * d, -95 * d, false, p(const Color(0xFFEA4335)));
+    canvas.drawArc(r, -135 * d, -90 * d, false, p(const Color(0xFFFBBC05)));
+    canvas.drawArc(r, 135 * d, -95 * d, false, p(const Color(0xFF34A853)));
+    canvas.drawArc(r, 40 * d, -80 * d, false, p(const Color(0xFF4285F4)));
+    canvas.drawLine(Offset(s.width / 2, s.height / 2), Offset(s.width - 2, s.height / 2), p(const Color(0xFF4285F4)));
+  }
+
+  @override
+  bool shouldRepaint(_GPainter o) => false;
 }

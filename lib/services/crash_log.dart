@@ -103,7 +103,7 @@ class CrashLog {
   static void install() {
     final previous = FlutterError.onError;
     FlutterError.onError = (details) {
-      error(details.exception, details.stack, where: details.library ?? 'flutter');
+      error(_withPlace(details), details.stack, where: details.library ?? 'flutter');
       previous?.call(details);
     };
     PlatformDispatcher.instance.onError = (e, s) {
@@ -111,6 +111,28 @@ class CrashLog {
       return true; // handled: keep running
     };
     GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointer);
+  }
+
+  /// The error plus which widget caused it, so a layout error in the log says where it is.
+  static Object _withPlace(FlutterErrorDetails details) {
+    try {
+      final lines = details.toString().split('\n');
+      final place = <String>[];
+      for (var i = 0; i < lines.length; i++) {
+        final l = lines[i].trim();
+        if (l.startsWith('The relevant error-causing widget was')) {
+          // The widget's name, then usually "Name:file:///…dart:LINE:COL" on the next line: keep the one with the file.
+          final next = lines.skip(i + 1).take(3).map((x) => x.trim()).where((x) => x.isNotEmpty).toList();
+          final withFile = next.where((x) => x.contains('file://'));
+          if (next.isNotEmpty) place.add('at ${withFile.isNotEmpty ? withFile.first : next.first}');
+        }
+        if (l.startsWith('creator:')) place.add(l + (i + 1 < lines.length ? ' ${lines[i + 1].trim()}' : ''));
+      }
+      if (place.isEmpty) return details.exception;
+      return '${details.exception}\n    ${place.join('\n    ')}';
+    } catch (_) {
+      return details.exception;
+    }
   }
 
   static void _onPointer(PointerEvent e) {

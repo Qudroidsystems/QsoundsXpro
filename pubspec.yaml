@@ -15,12 +15,24 @@ dependencies:
   get_storage: ^2.1.1
   crypto: ^3.0.6
 
-  # Local, offline-first data: patterns, grooves, loops, practice stats
+  # Audio: SoLoud (native C++ engine via FFI) plays the rendered loops on every platform
+  flutter_soloud: ^3.0.0
+
+  # Local, offline-first data: patterns, practice stats, sync state
   sqflite: ^2.4.2+1
   sqflite_common_ffi: ^2.4.0+3
   path_provider: ^2.1.6
 
-  # Files and desktop windows
+  # Recording from the microphone
+  record: ^6.2.1
+  flutter_midi_command: ">=1.0.3 <1.4.0" # 1.4 needs Dart 3.12; the MIDI code is the same
+  ffi: ^2.1.0
+
+  # Sign in with Google / Apple
+  google_sign_in: ^7.2.0
+  sign_in_with_apple: ^7.0.1
+
+  # Files, desktop windows, screen kept on while practising
   file_picker: ^13.4.1
   window_manager: ^0.5.2
   wakelock_plus: ^1.6.1
@@ -28,7 +40,6 @@ dependencies:
   google_fonts: ^8.2.1
   cupertino_icons: ^1.0.6
 
-  # Added with their features: the native audio engine, record (microphone), desktop_drop.
 
 dev_dependencies:
   flutter_test:
@@ -37,6 +48,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+  assets:
+    - assets/logos/
 
   fonts:
     - family: Poppins

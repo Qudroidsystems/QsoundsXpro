@@ -106,3 +106,8 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+
+# VST3 instrument host for Keys (native/qsvst3): built with the app and installed next to it.
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../native/qsvst3" "${CMAKE_BINARY_DIR}/qsvst3")
+install(FILES $<TARGET_FILE:qsvst3> DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)

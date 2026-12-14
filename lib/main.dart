@@ -1,14 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
-import 'controllers/account.dart';
 import 'core/config.dart';
 import 'services/crash_log.dart';
-import 'services/license_service.dart';
 import 'services/quit_guard.dart';
 
 /// QsoundsXpro — music practice for drummers and other musicians:
@@ -24,14 +21,8 @@ Future<void> main() async {
 
   if (AppConfig.isDesktop) await _setUpWindow();
 
-  if (AppConfig.isDesktop) {
-    // Free trial and licence for the desktop editions (phones and tablets use store subscriptions).
-    await Get.putAsync(() => LicenseService().start(), permanent: true);
-  }
-  await Get.putAsync(() => Account().start(), permanent: true);
-
+  // The rest starts behind the animated boot screen (services/boot.dart).
   runApp(const QsoundsApp());
-  if (AppConfig.isDesktop) QuitGuard.install();
 }
 
 Future<void> _setUpWindow() async {

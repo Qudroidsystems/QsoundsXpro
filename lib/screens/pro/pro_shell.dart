@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import '../../audio/audio_engine.dart';
 import '../../audio/flashback.dart';
 import '../../audio/metronome.dart';
+import '../../audio/music_player.dart';
 import '../../audio/recorder.dart';
 import '../../audio/sample_player.dart';
 import '../../audio/stem_player.dart';
@@ -27,6 +28,8 @@ import '../keys/keys_screen.dart';
 import '../kit/kit_screen.dart';
 import '../library/library_screen.dart';
 import '../live/live_loops_screen.dart';
+import '../music/music_mini_bar.dart';
+import '../music/music_screen.dart';
 import '../practice/metronome_screen.dart';
 import '../recorder/recorder_screen.dart';
 import '../sequencer/sequencer_screen.dart';
@@ -70,6 +73,7 @@ class ProShell extends StatefulWidget {
     ProSpace(Nav.practice, 'practice', 'Practice', Icons.speed, () => MetronomeScreen()),
     ProSpace(Nav.library, 'sounds', 'Sounds', Icons.folder_outlined, () => LibraryScreen()),
     ProSpace(Nav.grooves, 'grooves', 'Grooves', Icons.library_music_outlined, () => GroovesScreen()),
+    ProSpace(Nav.music, 'music', 'Music', Icons.headphones_rounded, () => const MusicScreen()),
   ];
 
   static final account = ProSpace(Nav.account, 'account', 'Account', Icons.person_outline, () => AccountScreen());
@@ -153,6 +157,7 @@ class _ProShellState extends State<ProShell> {
                 Expanded(
                   child: Column(children: [
                     Expanded(child: _MainArea()),
+                    const MusicMiniBar(),
                     QsDock(id: 'pro.smart', axis: Axis.vertical, end: true, byDefault: false, child: const SizedBox(height: 112, child: SmartControlsPane())),
                     Obx(() => Nav.tab.value == Nav.sequencer
                         ? const SizedBox.shrink()
@@ -205,13 +210,14 @@ class Transport {
   Transport._();
 
   static bool get anyPlaying =>
-      Player.to.isPlaying || StemPlayer.to.playing.value || SamplePlayer.to.playing.value || RecorderService.to.playing.value;
+      Player.to.isPlaying || StemPlayer.to.playing.value || SamplePlayer.to.playing.value || RecorderService.to.playing.value || MusicPlayer.to.playing.value;
 
   static Future<void> stopAll() async {
     if (Player.to.isPlaying) await Player.to.stop();
     if (StemPlayer.to.playing.value) await StemPlayer.to.pause();
     if (SamplePlayer.to.playing.value) await SamplePlayer.to.stop();
     if (RecorderService.to.playing.value) await RecorderService.to.stopPlayback();
+    if (MusicPlayer.to.playing.value) await MusicPlayer.to.pause();
   }
 
   /// Space bar: stop whatever plays, or start the current view.
@@ -224,6 +230,8 @@ class Transport {
         if (StemPlayer.to.song.value != null) await StemPlayer.to.play();
       case Nav.recorder:
         await RecorderService.to.play();
+      case Nav.music:
+        if (MusicPlayer.to.hasSong) await MusicPlayer.to.play();
       case Nav.practice:
         await Player.to.playMetronome(MetronomeSettings(bpm: Player.to.bpm.value), countInBars: 0);
       case Nav.library:

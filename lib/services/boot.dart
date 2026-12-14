@@ -9,6 +9,7 @@ import '../audio/drum_pads.dart';
 import '../audio/flashback.dart';
 import '../audio/keys/keys_service.dart';
 import '../audio/keys/plugin_host.dart';
+import '../audio/music_player.dart';
 import '../audio/recorder.dart';
 import '../audio/sample_player.dart';
 import '../audio/stem_player.dart';
@@ -23,6 +24,7 @@ import 'crash_log.dart';
 import 'library_service.dart';
 import 'license_service.dart';
 import 'midi_input.dart';
+import 'music_library.dart';
 import 'quit_guard.dart';
 import 'stems_service.dart';
 import 'sync_service.dart';
@@ -69,6 +71,11 @@ class Boot {
       ('Setting up the studio', () => Get.putAsync<Studio>(() => Studio().start(), permanent: true)),
       ('Loading your samples', () => Get.putAsync<LibraryService>(() => LibraryService().start(), permanent: true)),
       ('Loading your songs', () => Get.putAsync<StemsService>(() => StemsService().start(), permanent: true)),
+      ('Opening your music', () async {
+        await Get.putAsync<MusicLibrary>(() => MusicLibrary().start(), permanent: true);
+        await Get.putAsync<MusicPlayer>(() => MusicPlayer().start(), permanent: true);
+        MusicPlayer.to.restoreSession();
+      }),
       ('Connecting your drum kit', () async {
         await Get.putAsync<MidiInput>(() => MidiInput().start(), permanent: true);
         await Get.putAsync<DrumPads>(() => DrumPads().start(), permanent: true);

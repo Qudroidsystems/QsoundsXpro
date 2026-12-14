@@ -11,6 +11,8 @@ import '../ui/widgets.dart';
 import 'account/account_screen.dart';
 import 'grooves/grooves_screen.dart';
 import 'library/library_screen.dart';
+import 'music/music_mini_bar.dart';
+import 'music/music_screen.dart';
 import 'player_bar.dart';
 import 'pro/pro_shell.dart';
 import 'recorder/recorder_screen.dart';
@@ -44,6 +46,7 @@ class HomeScreen extends StatelessWidget {
     _Section(Nav.grooves, 'Grooves', Icons.library_music_outlined, () => GroovesScreen()),
     _Section(Nav.sequencer, 'Sequencer', Icons.grid_on, () => SequencerScreen()),
     _Section(Nav.stems, 'Stems', Icons.call_split, () => StemsScreen()),
+    _Section(Nav.music, 'Music', Icons.headphones_rounded, () => const MusicScreen()),
     _Section(Nav.studio, 'Studio', Icons.tune, () => StudioScreen()),
     _Section(Nav.recorder, 'Record', Icons.mic_none, () => RecorderScreen()),
     _Section(Nav.live, 'Live Loops', Icons.apps_rounded, () => const LiveLoopsScreen()),
@@ -110,6 +113,7 @@ class HomeScreen extends StatelessWidget {
           body: Column(children: [
             _TopBar(),
             Expanded(child: body),
+            const MusicMiniBar(),
             PlayerBar(),
           ]),
         );
@@ -124,7 +128,7 @@ class HomeScreen extends StatelessWidget {
             IconButton(icon: Icon(Icons.person_outline, color: Qs.text), onPressed: () => Nav.go(Nav.account)),
           ],
         ),
-        body: Column(children: [Expanded(child: body), PlayerBar(compact: true)]),
+        body: Column(children: [Expanded(child: body), const MusicMiniBar(), PlayerBar(compact: true)]),
         bottomNavigationBar: _PhoneNav(current: current.id),
       );
     });
@@ -268,7 +272,7 @@ class _PhoneNav extends StatelessWidget {
       isScrollControlled: true,
       builder: (c) => SafeArea(
         child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          for (final id in [Nav.live, Nav.kit, Nav.keys, Nav.recorder, Nav.breaker, Nav.library, Nav.studio, Nav.account])
+          for (final id in [Nav.music, Nav.live, Nav.kit, Nav.keys, Nav.recorder, Nav.breaker, Nav.library, Nav.studio, Nav.account])
             ListTile(
               leading: Icon(HomeScreen._byId(id).icon, color: Qs.text),
               title: Text(HomeScreen._byId(id).label, style: Qs.body),

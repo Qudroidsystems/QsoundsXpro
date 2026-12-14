@@ -1,0 +1,230 @@
+import 'dart:ffi';
+import 'dart:io';
+
+import 'package:ffi/ffi.dart';
+
+import '../../services/crash_log.dart';
+import 'instrument.dart';
+import 'synth_patch.dart';
+
+/// The live synth engine (native/qssynth) through dart:ffi: Mac and Windows (Linux if built).
+class QsSynthLib {
+  QsSynthLib._(DynamicLibrary l)
+      : _start = l.lookupFunction<Int32 Function(Double, Int32), int Function(double, int)>('qs_synth_start'),
+        _create = l.lookupFunction<Int32 Function(Double), int Function(double)>('qs_synth_create'),
+        _destroy = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_destroy'),
+        _param = l.lookupFunction<Void Function(Int32, Int32, Float), void Function(int, int, double)>('qs_synth_param'),
+        _mod = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32, Float), void Function(int, int, int, int, double)>('qs_synth_mod'),
+        _tuning = l.lookupFunction<Void Function(Int32, Pointer<Float>), void Function(int, Pointer<Float>)>('qs_synth_tuning'),
+        _midi = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32), void Function(int, int, int, int)>('qs_synth_midi'),
+        _allOff = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_all_notes_off'),
+        _error = l.lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>('qs_synth_error');
+
+  final int Function(double, int) _start;
+  final int Function(double) _create;
+  final void Function(int) _destroy;
+  final void Function(int, int, double) _param;
+  final void Function(int, int, int, int, double) _mod;
+  final void Function(int, Pointer<Float>) _tuning;
+  final void Function(int, int, int, int) _midi;
+  final void Function(int) _allOff;
+  final Pointer<Utf8> Function() _error;
+
+  static QsSynthLib? _lib;
+  static bool _tried = false;
+  static bool _started = false;
+
+  /// The library next to the app (Windows), in the app bundle, or where native/qssynth/build_mac.sh
+  /// put it (Mac); null when it is not there.
+  static QsSynthLib? get instance {
+    if (_tried) return _lib;
+    _tried = true;
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final home = Platform.environment['HOME'] ?? '';
+    final candidates = Platform.isWindows
+        ? ['$exeDir\\qssynth.dll', 'qssynth.dll']
+        : Platform.isMacOS
+            ? ['$exeDir/../Frameworks/libqssynth.dylib', '$home/Library/Application Support/QsoundsXpro/libqssynth.dylib', 'libqssynth.dylib']
+            : Platform.isLinux
+                ? ['$exeDir/lib/libqssynth.so', 'libqssynth.so']
+                : const <String>[];
+    for (final c in candidates) {
+      try {
+        return _lib = QsSynthLib._(DynamicLibrary.open(c));
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static bool get available => instance != null;
+
+  String error() => _error().toDartString();
+
+  /// A new synth on the sound card.
+  int create() {
+    if (!_started) {
+      _started = _start(48000, 256) == 1;
+      if (!_started) throw 'The live synth could not open the sound card: ${error()}';
+    }
+    final id = _create(48000);
+    if (id <= 0) throw 'The live synth did not start: ${error()}';
+    return id;
+  }
+}
+
+// Parameter ids: native/qssynth/src/qssynth.h.
+const _volume = 0, _poly = 1, _mono = 2, _glide = 3, _bendRange = 4, _mpe = 5, _mpeRange = 6;
+const _osc = 10, _oscStride = 10;
+const _sub = 30, _noise = 31;
+const _filterOn = 40, _filterType = 41, _cutoff = 42, _resonance = 43, _keyTrack = 44, _filterEnv = 45, _drive = 46;
+const _ampA = 50, _modA = 54;
+const _lfo = 60;
+const _delayTime = 70, _delayFb = 71, _delayMix = 72, _revSize = 73, _revDamp = 74, _revMix = 75;
+
+/// A synth patch played live by the native engine: every note filtered and modulated as it
+/// plays, with MPE (per-note bend, pressure and slide) and microtuning.
+class LiveSynthInstrument extends KeysInstrument {
+  LiveSynthInstrument._(this._lib, this._id, this.name);
+
+  static LiveSynthInstrument create(SynthPatch p) {
+    final lib = QsSynthLib.instance;
+    if (lib == null) throw 'The live synth engine is not installed (see native/qssynth).';
+    final i = LiveSynthInstrument._(lib, lib.create(), p.name);
+    i.apply(p);
+    return i;
+  }
+
+  final QsSynthLib _lib;
+  final int _id;
+  bool _gone = false;
+
+  @override
+  final String name;
+
+  @override
+  String get source => 'synth';
+
+  double _layerVolume = 0.8;
+  String? _tuningKey;
+
+  void _p(int id, double v) {
+    if (!_gone) _lib._param(_id, id, v);
+  }
+
+  /// Sends the whole patch (cheap: a few dozen numbers). Called again on every edit.
+  void apply(SynthPatch p) {
+    if (_gone) return;
+    final l = p.live;
+    _p(_volume, _layerVolume);
+    _p(_poly, l.poly.toDouble());
+    _p(_mono, l.mono ? 1 : 0);
+    _p(_glide, l.glide);
+    _p(_bendRange, l.bendRange.toDouble());
+    _p(_mpe, l.mpe ? 1 : 0);
+    _p(_mpeRange, l.mpeRange.toDouble());
+    for (var i = 0; i < 2; i++) {
+      final o = p.oscs[i], b = _osc + i * _oscStride;
+      _p(b, o.on ? 1 : 0);
+      _p(b + 1, o.wave.index.toDouble());
+      _p(b + 2, o.octave.toDouble());
+      _p(b + 3, o.semi.toDouble());
+      _p(b + 4, o.fine);
+      _p(b + 5, o.level);
+      _p(b + 6, o.shape);
+      _p(b + 7, o.ratio);
+      _p(b + 8, o.unison.toDouble());
+      _p(b + 9, o.spread);
+    }
+    _p(_sub, p.subLevel);
+    _p(_noise, p.noiseLevel);
+    _p(_filterOn, l.filterOn ? 1 : 0);
+    _p(_filterType, l.filterType.toDouble());
+    _p(_cutoff, l.cutoff);
+    _p(_resonance, l.resonance);
+    _p(_keyTrack, l.keyTrack);
+    _p(_filterEnv, l.filterEnv);
+    _p(_drive, l.drive);
+    final amp = [p.attack, p.decay, p.sustain, p.release], mod = [l.modA, l.modD, l.modS, l.modR];
+    for (var k = 0; k < 4; k++) {
+      _p(_ampA + k, amp[k]);
+      _p(_modA + k, mod[k]);
+    }
+    for (var k = 0; k < 2; k++) {
+      _p(_lfo + k * 4, l.lfos[k].shape.toDouble());
+      _p(_lfo + k * 4 + 1, l.lfos[k].rate);
+      _p(_lfo + k * 4 + 2, l.lfos[k].retrigger ? 1 : 0);
+    }
+    for (var k = 0; k < 8; k++) {
+      final m = l.mods[k];
+      _lib._mod(_id, k, m.source, m.destination, m.amount);
+    }
+    _p(_delayTime, l.delayTime);
+    _p(_delayFb, l.delayFeedback);
+    _p(_delayMix, l.delayMix);
+    _p(_revSize, l.reverbSize);
+    _p(_revDamp, l.reverbDamp);
+    _p(_revMix, l.reverbMix);
+    final key = l.tuning == null ? '' : '${l.tuningName}${l.tuning!.first}${l.tuning!.last}';
+    if (key != _tuningKey) {
+      _tuningKey = key;
+      final t = l.tuning;
+      if (t == null) {
+        _lib._tuning(_id, nullptr);
+      } else {
+        final buf = malloc<Float>(128);
+        for (var n = 0; n < 128; n++) {
+          buf[n] = t[n];
+        }
+        _lib._tuning(_id, buf);
+        malloc.free(buf);
+      }
+    }
+  }
+
+  void _midi(int status, int a, int b) {
+    if (!_gone) _lib._midi(_id, status, a, b);
+  }
+
+  @override
+  void noteOn(int note, int velocity) => noteOnCh(0, note, velocity);
+  @override
+  void noteOff(int note) => noteOffCh(0, note);
+  @override
+  void noteOnCh(int channel, int note, int velocity) => _midi(0x90 | (channel & 15), note, velocity);
+  @override
+  void noteOffCh(int channel, int note) => _midi(0x80 | (channel & 15), note, 0);
+  @override
+  void controller(int number, int value) => controllerCh(0, number, value);
+  @override
+  void controllerCh(int channel, int number, int value) => _midi(0xB0 | (channel & 15), number, value);
+  @override
+  void pitchBend(int value) => pitchBendCh(0, value);
+  @override
+  void pitchBendCh(int channel, int value) => _midi(0xE0 | (channel & 15), value & 127, (value >> 7) & 127);
+  @override
+  void pressureCh(int channel, int value) => _midi(0xD0 | (channel & 15), value, 0);
+
+  @override
+  void allNotesOff() {
+    if (!_gone) _lib._allOff(_id);
+  }
+
+  @override
+  set volume(double v) {
+    _layerVolume = v.clamp(0.0, 1.5);
+    _p(_volume, _layerVolume);
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_gone) return;
+    allNotesOff();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    _gone = true;
+    try {
+      _lib._destroy(_id);
+    } catch (e) {
+      CrashLog.note('Live synth not closed: $e');
+    }
+  }
+}

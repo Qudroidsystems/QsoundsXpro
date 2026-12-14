@@ -9,12 +9,17 @@ import '../../services/midi_input.dart';
 import '../../ui/toast.dart';
 import 'builtin_sounds.dart';
 import 'instrument.dart';
+import 'live_synth.dart';
+import 'keys_fx.dart';
 import 'plugin_host.dart';
+import 'sampler.dart';
 import 'soundfont.dart';
+import 'synth_engine.dart';
+import 'synth_patch.dart';
 
 /// One sound on the keyboard, over a range of keys.
 class KeysLayer {
-  KeysLayer({required this.sound, this.lo = 0, this.hi = 127, this.transpose = 0, this.volume = 0.8, this.muted = false, this.preset});
+  KeysLayer({required this.sound, this.lo = 0, this.hi = 127, this.transpose = 0, this.volume = 0.8, this.muted = false, this.preset, KeysFx? fx}) : fx = fx ?? KeysFx();
 
   /// What plays: 'builtin:epiano', 'sf2:<file>|<preset index>', 'au:<id>|<name>' or
   /// 'vst3:<path>|<id>|<name>'.
@@ -29,21 +34,29 @@ class KeysLayer {
   /// An Audio Unit's chosen factory preset.
   int? preset;
 
+  /// Filter, LFO and effects (built-in sounds and SoundFonts).
+  KeysFx fx;
+
   /// The loaded instrument (not saved).
   KeysInstrument? instrument;
   bool loading = false;
   String? problem;
 
   String get label {
+    if (sound.startsWith('synth:') && Get.isRegistered<KeysService>()) {
+      final p = KeysService.to.synthPatch(sound.substring(6));
+      if (p != null) return p.name;
+    }
     final i = instrument;
     if (i != null) return i.name;
     final parts = sound.split(':');
     if (parts.first == 'builtin') return BuiltinSounds.byId(parts.length > 1 ? parts[1] : '')?.name ?? 'Sound';
+    if (parts.first == 'synth') return (Get.isRegistered<KeysService>() ? KeysService.to.synthPatch(parts.last)?.name : null) ?? 'Synth';
     final rest = sound.substring(sound.indexOf(':') + 1).split('|');
     return rest.length > 1 ? rest.last : rest.first;
   }
 
-  Map<String, dynamic> toJson() => {'sound': sound, 'lo': lo, 'hi': hi, 'transpose': transpose, 'volume': volume, 'muted': muted, if (preset != null) 'preset': preset};
+  Map<String, dynamic> toJson() => {'sound': sound, 'lo': lo, 'hi': hi, 'transpose': transpose, 'volume': volume, 'muted': muted, if (preset != null) 'preset': preset, if (!fx.isEmpty) 'fx': fx.toJson()};
 
   factory KeysLayer.fromJson(Map j) => KeysLayer(
         sound: '${j['sound']}',
@@ -53,6 +66,7 @@ class KeysLayer {
         volume: (j['volume'] as num?)?.toDouble() ?? 0.8,
         muted: j['muted'] == true,
         preset: (j['preset'] as num?)?.toInt(),
+        fx: j['fx'] is Map ? KeysFx.fromJson(j['fx'] as Map) : null,
       );
 }
 
@@ -101,7 +115,14 @@ class KeysService extends GetxService {
   /// SoundFont files the user added.
   final RxList<String> soundFonts = <String>[].obs;
 
+  /// Synth patches: the factory ones, then the player's own.
+  final RxList<SynthPatch> synthPatches = <SynthPatch>[].obs;
+
   Future<KeysService> start() async {
+    synthPatches.assignAll([
+      ...SynthPatch.factoryPatches,
+      for (final j in _box.read<List>('keys_synth') ?? const []) if (j is Map) SynthPatch.fromJson(j),
+    ]);
     soundFonts.assignAll((_box.read<List>('keys_sf2') ?? const []).map((e) => '$e'));
     sets.assignAll([for (final j in _box.read<List>('keys_sets') ?? const []) if (j is Map) KeysSet.fromJson(j)]);
     final saved = _box.read<List>('keys_layers');
@@ -134,6 +155,7 @@ class KeysService extends GetxService {
       l.instrument = await _make(l.sound);
       l.instrument!.volume = l.volume;
       if (l.preset != null) await l.instrument!.choosePreset(l.preset!);
+      if (!l.fx.isEmpty) await l.instrument!.setEffects(l.fx);
     } catch (e, s) {
       l.problem = '$e';
       CrashLog.error(e, s, where: 'keys load ${l.sound}');
@@ -149,6 +171,11 @@ class KeysService extends GetxService {
     switch (kind) {
       case 'builtin':
         return (await BuiltinSounds.make(rest)).load();
+      case 'synth':
+        final patch = synthPatch(rest);
+        if (patch == null) throw 'This synth patch was deleted';
+        if (patch.liveOn && QsSynthLib.available) return LiveSynthInstrument.create(patch);
+        return (await SynthEngine.make(patch)).load();
       case 'sf2':
         final parts = rest.split('|');
         final font = await soundFont(parts[0]);
@@ -196,6 +223,8 @@ class KeysService extends GetxService {
       layers[index].sound = sound;
       layers[index].preset = null;
     }
+    // A synth patch brings its own filter and effects.
+    if (sound.startsWith('synth:')) layers[index].fx = synthPatch(sound.substring(6))?.fx.copy() ?? layers[index].fx;
     _save();
     await _load(layers[index]);
   }
@@ -243,6 +272,143 @@ class KeysService extends GetxService {
     await l.instrument?.choosePreset(preset);
   }
 
+  Timer? _saveSoon;
+
+  /// Changes layer [index]'s effects (live, on the notes sounding too).
+  Future<void> setFx(int index, KeysFx fx) async {
+    if (index < 0 || index >= layers.length) return;
+    final l = layers[index];
+    l.fx = fx;
+    _saveSoon?.cancel();
+    _saveSoon = Timer(const Duration(milliseconds: 400), _save);
+    final inst = l.instrument;
+    if (inst == null || !inst.supportsEffects) return;
+    try {
+      await inst.setEffects(fx);
+    } catch (e, s) {
+      CrashLog.error(e, s, where: 'keys effects');
+    }
+  }
+
+  // ------------------------------------------------------------------ synth patches
+
+  SynthPatch? synthPatch(String id) => synthPatches.where((p) => p.id == id).firstOrNull;
+
+  void _saveSynths() {
+    _box.write('keys_synth', [for (final p in synthPatches) if (!p.factory) p.toJson()]);
+    version.value++;
+  }
+
+  String _newId() => 'u${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
+
+  /// A new plain patch (or a copy of [from]), saved with the player's patches.
+  SynthPatch newSynth({SynthPatch? from}) {
+    final p = from == null ? SynthPatch.init(_newId()) : from.copyWith(id: _newId(), name: '${from.name} copy');
+    p.category = 'Mine';
+    synthPatches.add(p);
+    _saveSynths();
+    return p;
+  }
+
+  void deleteSynth(String id) {
+    final p = synthPatch(id);
+    if (p == null || p.factory) return;
+    synthPatches.remove(p);
+    _saveSynths();
+  }
+
+  /// The patch layer [index] plays, ready to edit: a factory patch is copied first (the layer
+  /// switches to the copy, which sounds the same, so nothing reloads).
+  SynthPatch? editableSynth(int index) {
+    if (index < 0 || index >= layers.length) return null;
+    final l = layers[index];
+    if (!l.sound.startsWith('synth:')) return null;
+    final p = synthPatch(l.sound.substring(6));
+    if (p == null) return null;
+    if (!p.factory) return p;
+    final mine = p.copyWith(id: _newId(), name: '${p.name} (mine)')..category = 'Mine';
+    mine.fx = l.fx.copy();
+    synthPatches.add(mine);
+    for (final x in layers.where((x) => x.sound == l.sound && x == l)) {
+      x.sound = mine.sound;
+    }
+    _saveSynths();
+    _save();
+    return mine;
+  }
+
+  final Map<String, Timer> _renderSoon = {};
+  final Map<String, int> _renderGen = {};
+  final Map<String, String> _rendered = {};
+
+  /// Saves an edited patch. The layers playing it hear the change: the release at once, the
+  /// rest once it is rendered again (shortly after the last change).
+  void updateSynth(SynthPatch p) {
+    if (p.factory) return;
+    _saveSynths();
+    for (final l in layers.where((l) => l.sound == p.sound).toList()) {
+      final inst = l.instrument;
+      // Live engine on or off: a different instrument.
+      final wantLive = p.liveOn && QsSynthLib.available;
+      if ((inst is LiveSynthInstrument) != wantLive && inst != null && !l.loading) {
+        unawaited(_load(l));
+        continue;
+      }
+      if (inst is LiveSynthInstrument) inst.apply(p);
+      if (inst is SamplerInstrument) {
+        for (final z in inst.zones) {
+          z.release = p.release;
+        }
+      }
+    }
+    if (p.liveOn && QsSynthLib.available) return; // the live engine needs no rendering
+    final key = '${p.soundJson()}';
+    if (_rendered[p.id] == key) return;
+    _renderSoon[p.id]?.cancel();
+    _renderSoon[p.id] = Timer(const Duration(milliseconds: 450), () => _rerender(p, key));
+  }
+
+  Future<void> _rerender(SynthPatch p, String key) async {
+    final gen = (_renderGen[p.id] ?? 0) + 1;
+    _renderGen[p.id] = gen;
+    try {
+      for (final l in layers.where((l) => l.sound == p.sound).toList()) {
+        l.loading = true;
+        version.value++;
+        final next = await (await SynthEngine.make(p)).load();
+        if (_renderGen[p.id] != gen || l.sound != p.sound || !layers.contains(l)) {
+          unawaited(next.dispose());
+          continue;
+        }
+        next.volume = l.volume;
+        await next.setEffects(l.fx);
+        final old = l.instrument;
+        l.instrument = next;
+        l.loading = false;
+        version.value++;
+        unawaited(old?.dispose());
+      }
+      _rendered[p.id] = key;
+    } catch (e, s) {
+      CrashLog.error(e, s, where: 'synth render');
+    } finally {
+      for (final l in layers.where((l) => l.sound == p.sound)) {
+        l.loading = false;
+      }
+      version.value++;
+    }
+  }
+
+  /// Puts layer [index]'s current filter and effects into its synth patch.
+  void keepFxInSynth(int index) {
+    if (index < 0 || index >= layers.length) return;
+    final l = layers[index];
+    final p = l.sound.startsWith('synth:') ? synthPatch(l.sound.substring(6)) : null;
+    if (p == null || p.factory) return;
+    p.fx = l.fx.copy();
+    _saveSynths();
+  }
+
   /// Quick split: layer 0 below [point], layer 1 from [point] up.
   void splitAt(int point) {
     if (layers.length < 2) return;
@@ -256,18 +422,23 @@ class KeysService extends GetxService {
   // ------------------------------------------------------------------ playing
 
   void _onMidi(MidiMsg m) {
+    final ch = m.status & 0x0F;
     if (m.isNoteOn) {
-      noteOn(m.data1, m.data2);
+      noteOn(m.data1, m.data2, channel: ch);
     } else if (m.isNoteOff) {
-      noteOff(m.data1);
+      noteOff(m.data1, channel: ch);
     } else if (m.type == 0xB0) {
-      controller(m.data1, m.data2);
+      controller(m.data1, m.data2, channel: ch);
     } else if (m.type == 0xE0) {
-      pitchBend(m.data1 | (m.data2 << 7));
+      pitchBend(m.data1 | (m.data2 << 7), channel: ch);
+    } else if (m.type == 0xD0) {
+      for (final l in layers) {
+        l.instrument?.pressureCh(ch, m.data1);
+      }
     }
   }
 
-  void noteOn(int note, int velocity) {
+  void noteOn(int note, int velocity, {int channel = 0}) {
     final split = learnSplit.value;
     if (split != null) {
       learnSplit.value = null;
@@ -291,29 +462,29 @@ class KeysService extends GetxService {
       final inst = l.instrument;
       if (l.muted || inst == null || note < l.lo || note > l.hi) continue;
       final n = (note + l.transpose).clamp(0, 127);
-      inst.noteOn(n, velocity);
+      inst.noteOnCh(channel, n, velocity);
       started.add((l, n));
     }
-    _sounding[note] = started;
+    _sounding[channel << 8 | note] = started;
   }
 
-  void noteOff(int note) {
+  void noteOff(int note, {int channel = 0}) {
     down.remove(note);
-    for (final (l, n) in _sounding.remove(note) ?? const <(KeysLayer, int)>[]) {
-      l.instrument?.noteOff(n);
+    for (final (l, n) in _sounding.remove(channel << 8 | note) ?? const <(KeysLayer, int)>[]) {
+      l.instrument?.noteOffCh(channel, n);
     }
   }
 
-  void controller(int number, int value) {
+  void controller(int number, int value, {int channel = 0}) {
     if (number == 64) sustain.value = value >= 64;
     for (final l in layers) {
-      l.instrument?.controller(number, value);
+      l.instrument?.controllerCh(channel, number, value);
     }
   }
 
-  void pitchBend(int value) {
+  void pitchBend(int value, {int channel = 0}) {
     for (final l in layers) {
-      l.instrument?.pitchBend(value);
+      l.instrument?.pitchBendCh(channel, value);
     }
   }
 
@@ -356,6 +527,7 @@ class KeysService extends GetxService {
         n.instrument = same.instrument;
         old.remove(same);
         n.instrument!.volume = n.volume;
+        unawaited(n.instrument!.setEffects(n.fx));
       }
     }
     layers.assignAll(next);
@@ -382,3 +554,4 @@ class KeysService extends GetxService {
     super.onClose();
   }
 }
+

@@ -47,5 +47,19 @@ Sounds:
     `libqsvst3.dylib` in `~/Library/Application Support/QsoundsXpro/`. For a release, copy it into
     the app bundle's `Contents/Frameworks/`.
 
+Effects and synth (built in, every device):
+- **Effects** (⚙︎ on a layer): filter with envelope, key tracking and LFO, drive, bit crusher, tone EQ,
+  chorus, delay and reverb, per layer, with presets (`lib/audio/keys/keys_fx.dart`).
+- **Synth** (Keys › Synth): two oscillators (sine, triangle, saw, pulse, wavetable, FM) with unison, sub,
+  noise and an envelope; factory and own patches. Rendered into notes, so it works everywhere
+  (`lib/audio/keys/synth_engine.dart`).
+- **Live engine** (Mac, Windows): a synth patch's "Live engine" switch plays it with `native/qssynth`
+  (our own C++ DSP, miniaudio): a filter on every note, mod envelope, 2 LFOs, an 8-slot mod matrix,
+  glide/mono, MPE and Scala (.scl) microtuning, delay and reverb.
+  - Windows: built automatically by `flutter build windows`.
+  - Mac: run `native/qssynth/build_mac.sh` once (needs CMake). It installs `libqssynth.dylib` in
+    `~/Library/Application Support/QsoundsXpro/`; for a release, copy it into `Contents/Frameworks/`.
+  - Engine checks: `cmake --build native/qssynth/build --target qssynth_test && native/qssynth/build/qssynth_test`.
+
 MIDI devices are routed in Drum Kit › MIDI devices: **Auto** sends channel 10 to the drums and every
 other channel to Keys; each device can also be set to Drums, Keys or Live Loops.

@@ -17,6 +17,9 @@ import '../../ui/tokens.dart';
 import '../../ui/toast.dart';
 import '../../ui/widgets.dart';
 import '../pro/panes.dart' show Segmented;
+import 'keys_fx_panel.dart';
+import 'synth_panel.dart';
+import '../../audio/keys/synth_patch.dart';
 
 const _names = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
 String noteName(int n) => '${_names[n % 12]}${n ~/ 12 - 1}';
@@ -34,6 +37,8 @@ class KeysScreen extends StatefulWidget {
 class _KeysScreenState extends State<KeysScreen> {
   KeysService get _k => KeysService.to;
   int _layer = 0; // where the browser puts a sound
+  int? _fxOpen; // the layer whose effects are shown
+  int? _synthOpen; // the layer whose synth patch is shown
   int _tab = 0; // browser: built-in, SoundFonts, plug-ins
   String _q = '';
   String? _openFont;
@@ -165,7 +170,7 @@ class _KeysScreenState extends State<KeysScreen> {
             child: Row(children: [
               Text('Sounds', style: TextStyle(color: Qs.text, fontWeight: FontWeight.w700)),
               const Spacer(),
-              Segmented(items: const ['Built-in', 'SoundFonts', 'Plug-ins'], index: _tab, itemWidth: 72, onChanged: (i) => setState(() => _tab = i)),
+              Segmented(items: const ['Built-in', 'Synth', 'SoundFonts', 'Plug-ins'], index: _tab, itemWidth: 60, onChanged: (i) => setState(() => _tab = i)),
             ]),
           ),
           Obx(() => Padding(
@@ -197,7 +202,7 @@ class _KeysScreenState extends State<KeysScreen> {
           Expanded(
             child: AnimatedSwitcher(
               duration: QsMotion.d(220),
-              child: KeyedSubtree(key: ValueKey(_tab), child: [_builtin, _fonts, _plugins][_tab]()),
+              child: KeyedSubtree(key: ValueKey(_tab), child: [_builtin, _synth, _fonts, _plugins][_tab]()),
             ),
           ),
         ]),
@@ -228,6 +233,45 @@ class _KeysScreenState extends State<KeysScreen> {
       ],
     ]);
   }
+
+  Widget _synth() => Obx(() {
+        _k.version.value;
+        final groups = <String, List<SynthPatch>>{};
+        for (final p in _k.synthPatches.where((p) => _m('${p.name} ${p.category}'))) {
+          groups.putIfAbsent(p.factory ? p.category : 'My patches', () => []).add(p);
+        }
+        // Mine first.
+        final order = [if (groups.containsKey('My patches')) 'My patches', ...groups.keys.where((k) => k != 'My patches')];
+        return ListView(children: [
+          Padding(
+            padding: const EdgeInsets.all(10),
+            child: QsButton('New synth patch', icon: Icons.add, height: 30, expand: true, onPressed: () async {
+              final p = _k.newSynth();
+              final i = _layer >= _k.layers.length ? _k.layers.length : _layer;
+              await _put(p.sound);
+              setState(() => _synthOpen = i);
+            }),
+          ),
+          for (final g in order) ...[
+            Padding(padding: const EdgeInsets.fromLTRB(14, 10, 14, 2), child: QsCaps(g)),
+            for (final p in groups[g]!)
+              _row(p.name, p.factory ? 'Synth · factory' : 'Synth · mine', Icons.graphic_eq, () => _put(p.sound),
+                  trailing: p.factory
+                      ? null
+                      : IconButton(
+                          icon: Icon(Icons.close, size: 15, color: Qs.faint),
+                          tooltip: 'Delete this patch',
+                          onPressed: () {
+                            if (_k.layers.any((l) => l.sound == p.sound)) {
+                              QsToast.show('A layer is playing this patch: choose another sound for it first.', icon: Icons.info_outline, color: Qs.muted);
+                              return;
+                            }
+                            _k.deleteSynth(p.id);
+                          },
+                        )),
+          ],
+        ]);
+      });
 
   Widget _fonts() => Obx(() {
         final files = _k.soundFonts.toList();
@@ -334,7 +378,11 @@ class _KeysScreenState extends State<KeysScreen> {
               QsButton('Add layer', icon: Icons.add, height: 28, outlined: true, onPressed: () => setState(() => _layer = layers.length)),
           ]),
           const SizedBox(height: 10),
-          for (var i = 0; i < layers.length; i++) QsAppear(index: i, child: _layerCard(i, layers[i])),
+          for (var i = 0; i < layers.length; i++) ...[
+            QsAppear(index: i, child: _layerCard(i, layers[i])),
+            if (_synthOpen == i && layers[i].sound.startsWith('synth:')) SynthPanel(key: ValueKey('synth$i${layers[i].sound}'), layer: i),
+            if (_fxOpen == i && (layers[i].instrument?.supportsEffects ?? false)) KeysFxPanel(key: ValueKey('fx$i${layers[i].sound}'), layer: i),
+          ],
           if (_layer >= layers.length && layers.length < KeysService.maxLayers)
             Container(
               height: 64,
@@ -376,7 +424,7 @@ class _KeysScreenState extends State<KeysScreen> {
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(l.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: l.muted ? Qs.faint : Qs.text, fontSize: 13.5, fontWeight: FontWeight.w600)),
                 Text(
-                  l.loading ? 'Loading…' : (l.problem ?? '${switch (inst?.source) { 'au' => 'Audio Unit', 'vst3' => 'VST3', 'soundfont' => 'SoundFont', _ => 'Built in' }} · ${noteName(l.lo)}–${noteName(l.hi)}'),
+                  l.loading ? 'Loading…' : (l.problem ?? '${switch (inst?.source) { 'au' => 'Audio Unit', 'vst3' => 'VST3', 'soundfont' => 'SoundFont', 'synth' => 'Synth', _ => 'Built in' }} · ${noteName(l.lo)}–${noteName(l.hi)}'),
                   style: TextStyle(color: l.problem != null ? Qs.red : Qs.faint, fontSize: 11),
                 ),
               ]),
@@ -391,10 +439,18 @@ class _KeysScreenState extends State<KeysScreen> {
                   QsToast.error(e);
                 }
               }),
+            if (l.sound.startsWith('synth:'))
+              QsIconButton(Icons.graphic_eq, size: 28, iconSize: 15, active: _synthOpen == i, tooltip: 'Edit the synth', onPressed: () => setState(() => _synthOpen = _synthOpen == i ? null : i)),
+            if (inst != null && inst.supportsEffects)
+              QsIconButton(Icons.tune, size: 28, iconSize: 15, active: _fxOpen == i || !l.fx.isEmpty, tooltip: 'Filter, LFO and effects', onPressed: () => setState(() => _fxOpen = _fxOpen == i ? null : i)),
             QsIconButton(l.muted ? Icons.volume_off : Icons.volume_up, size: 28, iconSize: 15, active: l.muted, color: Qs.cyan, tooltip: 'Mute', onPressed: () => _k.toggleMute(i)),
             QsIconButton(Icons.delete_outline, size: 28, iconSize: 15, tooltip: 'Remove the layer', onPressed: () {
               _k.removeLayer(i);
-              setState(() => _layer = max(0, _layer - 1));
+              setState(() {
+                _layer = max(0, _layer - 1);
+                _fxOpen = null;
+                _synthOpen = null;
+              });
             }),
           ]),
           const SizedBox(height: 10),

@@ -1,0 +1,444 @@
+import 'dart:math';
+
+import 'keys_fx.dart';
+
+/// An oscillator's waveform.
+enum SynthWave {
+  sine('Sine'),
+  triangle('Triangle'),
+  saw('Saw'),
+  square('Pulse'),
+  wavetable('Wavetable'),
+  fm('FM');
+
+  const SynthWave(this.label);
+
+  final String label;
+
+  /// What the [SynthOsc.shape] knob does for this wave (null: nothing).
+  String? get shapeLabel => switch (this) {
+        square => 'Width',
+        wavetable => 'Position',
+        fm => 'FM amount',
+        saw => 'Brightness',
+        _ => null,
+      };
+}
+
+/// One oscillator of a [SynthPatch].
+class SynthOsc {
+  SynthOsc({
+    this.on = true,
+    this.wave = SynthWave.saw,
+    this.octave = 0,
+    this.semi = 0,
+    this.fine = 0,
+    this.level = 0.8,
+    this.shape = 0.5,
+    this.ratio = 2,
+    this.unison = 1,
+    this.spread = 12,
+  });
+
+  bool on;
+  SynthWave wave;
+
+  /// −3…3 octaves, −12…12 semitones, −50…50 cents.
+  int octave;
+  int semi;
+  double fine;
+
+  /// 0…1.
+  double level;
+
+  /// 0…1: pulse width (square), table position (wavetable), modulation index (FM), brightness (saw).
+  double shape;
+
+  /// FM: the modulator's frequency as a multiple of the note (0.5…8).
+  double ratio;
+
+  /// Voices stacked on each note (1…7), spread ±[spread] cents apart.
+  int unison;
+  double spread;
+
+  /// The oscillator's pitch as a multiple of the note's.
+  double get pitch => pow(2, octave + (semi + fine / 100) / 12).toDouble();
+
+  Map<String, dynamic> toJson() => {
+        'on': on,
+        'wave': wave.name,
+        'octave': octave,
+        'semi': semi,
+        'fine': fine,
+        'level': level,
+        'shape': shape,
+        'ratio': ratio,
+        'unison': unison,
+        'spread': spread,
+      };
+
+  factory SynthOsc.fromJson(Map j) {
+    final d = SynthOsc();
+    double n(String k, double def, double lo, double hi) => ((j[k] as num?)?.toDouble() ?? def).clamp(lo, hi).toDouble();
+    int i(String k, int def, int lo, int hi) => ((j[k] as num?)?.toInt() ?? def).clamp(lo, hi);
+    return SynthOsc(
+      on: j['on'] != false,
+      wave: SynthWave.values.where((w) => w.name == j['wave']).firstOrNull ?? SynthWave.saw,
+      octave: i('octave', 0, -3, 3),
+      semi: i('semi', 0, -12, 12),
+      fine: n('fine', 0, -50, 50),
+      level: n('level', d.level, 0, 1),
+      shape: n('shape', d.shape, 0, 1),
+      ratio: n('ratio', d.ratio, 0.5, 8),
+      unison: i('unison', 1, 1, 7),
+      spread: n('spread', d.spread, 0, 50),
+    );
+  }
+}
+
+/// A sound made with the synth: two oscillators, a sub oscillator and noise, shaped by an
+/// amplitude envelope. Like a synth patch it also keeps the filter and effects ([fx]) it was made
+/// with: choosing the patch puts them on the layer.
+///
+/// The sound is rendered once into notes (see `SynthEngine`) and played like the other built-in
+/// sounds, so it works on every device.
+class SynthPatch {
+  SynthPatch({
+    required this.id,
+    required this.name,
+    this.category = 'Mine',
+    List<SynthOsc>? oscs,
+    this.subLevel = 0,
+    this.noiseLevel = 0,
+    this.attack = 0.003,
+    this.decay = 0.5,
+    this.sustain = 0.8,
+    this.release = 0.3,
+    this.factory = false,
+    KeysFx? fx,
+    this.liveOn = false,
+    LiveSettings? live,
+  })  : oscs = oscs ?? [SynthOsc(), SynthOsc(on: false, semi: 7, level: 0.5)],
+        fx = fx ?? KeysFx(),
+        live = live ?? LiveSettings();
+
+  final String id;
+  String name;
+  String category;
+
+  /// Always two.
+  final List<SynthOsc> oscs;
+
+  /// A sine an octave below the note, and white noise; 0…1.
+  double subLevel;
+  double noiseLevel;
+
+  /// Seconds (attack, decay, release) and level (sustain, 0…1).
+  double attack;
+  double decay;
+  double sustain;
+  double release;
+
+  /// Comes with the app (read-only: editing one makes a copy).
+  final bool factory;
+
+  KeysFx fx;
+
+  /// Played by the live engine (native/qssynth: Mac, Windows) instead of rendered notes: a
+  /// filter on every note, modulation, MPE and microtuning, as set in [live].
+  bool liveOn;
+  LiveSettings live;
+
+  String get sound => 'synth:$id';
+
+  SynthPatch copyWith({required String id, String? name, bool factory = false}) {
+    final j = toJson();
+    return SynthPatch.fromJson({...j, 'id': id, 'name': name ?? this.name}, factory: factory);
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'category': category,
+        'oscs': [for (final o in oscs) o.toJson()],
+        'sub': subLevel,
+        'noise': noiseLevel,
+        'attack': attack,
+        'decay': decay,
+        'sustain': sustain,
+        'release': release,
+        if (!fx.isEmpty) 'fx': fx.toJson(),
+        if (liveOn) 'liveOn': true,
+        'live': live.toJson(),
+      };
+
+  /// Just what changes the rendered sound (not the name or the effects).
+  Map<String, dynamic> soundJson() => toJson()
+    ..remove('id')
+    ..remove('name')
+    ..remove('category')
+    ..remove('fx')
+    ..remove('release')
+    ..remove('liveOn')
+    ..remove('live');
+
+  factory SynthPatch.fromJson(Map j, {bool factory = false}) {
+    double n(String k, double def, double lo, double hi) => ((j[k] as num?)?.toDouble() ?? def).clamp(lo, hi).toDouble();
+    final list = [for (final o in (j['oscs'] as List? ?? const [])) if (o is Map) SynthOsc.fromJson(o)];
+    while (list.length < 2) {
+      list.add(SynthOsc(on: false));
+    }
+    return SynthPatch(
+      id: '${j['id']}',
+      name: '${j['name'] ?? 'Synth'}',
+      category: '${j['category'] ?? 'Mine'}',
+      oscs: list.take(2).toList(),
+      subLevel: n('sub', 0, 0, 1),
+      noiseLevel: n('noise', 0, 0, 1),
+      attack: n('attack', 0.003, 0.001, 4),
+      decay: n('decay', 0.5, 0.01, 4),
+      sustain: n('sustain', 0.8, 0, 1),
+      release: n('release', 0.3, 0.01, 6),
+      factory: factory,
+      fx: j['fx'] is Map ? KeysFx.fromJson(j['fx'] as Map) : null,
+      liveOn: j['liveOn'] == true,
+      live: j['live'] is Map ? LiveSettings.fromJson(j['live'] as Map) : null,
+    );
+  }
+
+  /// A plain saw: the start of a new patch.
+  static SynthPatch init(String id) => SynthPatch(id: id, name: 'New synth');
+
+  /// The patches that come with the app.
+  static final List<SynthPatch> factoryPatches = [
+    SynthPatch(id: 'f_supersaw', name: 'Supersaw Lead', category: 'Leads', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.saw, unison: 7, spread: 22, shape: 0.8),
+      SynthOsc(wave: SynthWave.saw, octave: 1, unison: 3, spread: 14, level: 0.35),
+    ], attack: 0.004, decay: 0.6, sustain: 0.85, release: 0.35, fx: KeysFx(filterOn: true, cutoff: 5200, resonance: 1, keyTrack: 0.4, chorusOn: true, chorusMix: 0.3, delayOn: true, delayTime: 0.375, delayFeedback: 0.3, delayMix: 0.22, reverbOn: true, reverbSize: 0.5, reverbMix: 0.18)),
+    SynthPatch(id: 'f_hollow', name: 'Hollow Pulse Lead', category: 'Leads', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.square, shape: 0.18, unison: 2, spread: 6),
+      SynthOsc(wave: SynthWave.triangle, octave: 1, level: 0.3),
+    ], attack: 0.01, decay: 0.3, sustain: 0.9, release: 0.25, fx: KeysFx(filterOn: true, cutoff: 3000, resonance: 2.5, envAmount: 0.25, envDecay: 0.3, delayOn: true, delayTime: 0.25, delayFeedback: 0.35, delayMix: 0.2)),
+    SynthPatch(id: 'f_square_bass', name: 'Square Bass', category: 'Bass', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.square, octave: -1, shape: 0.5),
+      SynthOsc(on: false),
+    ], subLevel: 0.6, attack: 0.002, decay: 0.4, sustain: 0.6, release: 0.08, fx: KeysFx(filterOn: true, cutoff: 650, resonance: 2.2, keyTrack: 0.3, envAmount: 0.55, envDecay: 0.25)),
+    SynthPatch(id: 'f_reese', name: 'Reese Bass', category: 'Bass', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.saw, octave: -1, fine: -9, unison: 2, spread: 8),
+      SynthOsc(wave: SynthWave.saw, octave: -1, fine: 9, level: 0.8),
+    ], subLevel: 0.4, attack: 0.004, decay: 0.5, sustain: 0.9, release: 0.12, fx: KeysFx(filterOn: true, cutoff: 900, resonance: 1.5, keyTrack: 0.2, driveOn: true, drive: 0.35)),
+    SynthPatch(id: 'f_sub', name: 'Sub Bass', category: 'Bass', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.sine, octave: -1),
+      SynthOsc(wave: SynthWave.triangle, octave: -1, level: 0.25),
+    ], attack: 0.003, decay: 0.3, sustain: 1, release: 0.1),
+    SynthPatch(id: 'f_fm_bass', name: 'FM Bass', category: 'Bass', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.fm, octave: -1, ratio: 1, shape: 0.45),
+      SynthOsc(on: false),
+    ], subLevel: 0.3, attack: 0.002, decay: 0.35, sustain: 0.5, release: 0.1),
+    SynthPatch(id: 'f_wt_pad', name: 'Wavetable Pad', category: 'Pads', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.wavetable, shape: 0.62, unison: 5, spread: 14),
+      SynthOsc(wave: SynthWave.wavetable, shape: 0.3, octave: 1, unison: 3, spread: 10, level: 0.35),
+    ], attack: 0.9, decay: 1.2, sustain: 0.8, release: 1.6, fx: KeysFx(chorusOn: true, chorusMix: 0.45, chorusRate: 0.35, reverbOn: true, reverbSize: 0.85, reverbMix: 0.38)),
+    SynthPatch(id: 'f_glass', name: 'Glass Pad', category: 'Pads', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.triangle, unison: 3, spread: 9),
+      SynthOsc(wave: SynthWave.sine, octave: 1, semi: 7, level: 0.3),
+    ], attack: 0.6, decay: 1.5, sustain: 0.7, release: 2.0, fx: KeysFx(reverbOn: true, reverbSize: 0.9, reverbDamp: 0.3, reverbMix: 0.42, delayOn: true, delayTime: 0.5, delayFeedback: 0.4, delayMix: 0.2)),
+    SynthPatch(id: 'f_noise_sweep', name: 'Noise Sweep', category: 'Pads', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.saw, unison: 4, spread: 20, level: 0.5),
+      SynthOsc(on: false),
+    ], noiseLevel: 0.7, attack: 1.2, decay: 1, sustain: 0.8, release: 1.8, fx: KeysFx(filterOn: true, filterType: 2, cutoff: 1200, resonance: 5, keyTrack: 0, lfoOn: true, lfoTarget: LfoTarget.cutoff, lfoRate: 0.15, lfoDepth: 0.8, reverbOn: true, reverbSize: 0.8, reverbMix: 0.35)),
+    SynthPatch(id: 'f_pluck', name: 'Synth Pluck', category: 'Plucks & keys', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.saw, unison: 2, spread: 7),
+      SynthOsc(wave: SynthWave.square, octave: 1, shape: 0.3, level: 0.3),
+    ], attack: 0.001, decay: 0.35, sustain: 0, release: 0.2, fx: KeysFx(filterOn: true, cutoff: 600, resonance: 3, keyTrack: 0.7, envAmount: 0.75, envDecay: 0.25, delayOn: true, delayTime: 0.375, delayFeedback: 0.35, delayMix: 0.25, reverbOn: true, reverbSize: 0.5, reverbMix: 0.2)),
+    SynthPatch(id: 'f_fm_bell', name: 'FM Bell', category: 'Plucks & keys', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.fm, ratio: 3.5, shape: 0.55),
+      SynthOsc(wave: SynthWave.sine, octave: 1, level: 0.2),
+    ], attack: 0.001, decay: 1.8, sustain: 0, release: 1.2, fx: KeysFx(reverbOn: true, reverbSize: 0.7, reverbMix: 0.3)),
+    SynthPatch(id: 'f_brass', name: 'Synth Brass', category: 'Plucks & keys', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.saw, unison: 3, spread: 10),
+      SynthOsc(wave: SynthWave.saw, octave: -1, level: 0.4),
+    ], attack: 0.06, decay: 0.5, sustain: 0.8, release: 0.25, fx: KeysFx(filterOn: true, cutoff: 1400, resonance: 1.3, keyTrack: 0.5, envAmount: 0.4, envDecay: 0.35, reverbOn: true, reverbSize: 0.5, reverbMix: 0.15)),
+    SynthPatch(id: 'f_chip', name: 'Chip Square', category: 'Plucks & keys', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.square, shape: 0.25),
+      SynthOsc(on: false),
+    ], attack: 0.001, decay: 0.2, sustain: 0.6, release: 0.05, fx: KeysFx(crushOn: true, crushRate: 11000, crushBits: 6)),
+  ];
+}
+
+/// What the live engine adds to a patch (see native/qssynth/src/qssynth.h).
+class LiveSettings {
+  LiveSettings({
+    this.filterOn = true,
+    this.filterType = 0,
+    this.cutoff = 3000,
+    this.resonance = 0.2,
+    this.keyTrack = 0.5,
+    this.filterEnv = 0,
+    this.drive = 0,
+    this.modA = 0.003,
+    this.modD = 0.5,
+    this.modS = 0,
+    this.modR = 0.3,
+    List<LiveLfo>? lfos,
+    List<LiveMod>? mods,
+    this.poly = 16,
+    this.mono = false,
+    this.glide = 0,
+    this.bendRange = 2,
+    this.mpe = false,
+    this.mpeRange = 48,
+    this.delayTime = 0.375,
+    this.delayFeedback = 0.35,
+    this.delayMix = 0,
+    this.reverbSize = 0.6,
+    this.reverbDamp = 0.5,
+    this.reverbMix = 0,
+    this.tuningName,
+    this.tuning,
+  })  : lfos = lfos ?? [LiveLfo(), LiveLfo(rate: 0.5)],
+        mods = mods ?? List.generate(8, (_) => LiveMod());
+
+  /// 0 low-pass 12 dB, 1 low-pass 24 dB, 2 high-pass, 3 band-pass, 4 notch.
+  bool filterOn;
+  int filterType;
+  double cutoff, resonance, keyTrack;
+
+  /// Octaves the mod envelope moves the cutoff (−6…6).
+  double filterEnv;
+  double drive;
+
+  /// The mod envelope (also a modulation source).
+  double modA, modD, modS, modR;
+
+  final List<LiveLfo> lfos;
+  final List<LiveMod> mods;
+
+  int poly;
+  bool mono;
+  double glide;
+  int bendRange;
+  bool mpe;
+  int mpeRange;
+
+  double delayTime, delayFeedback, delayMix, reverbSize, reverbDamp, reverbMix;
+
+  /// A Scala tuning: its name and 128 frequencies (null: equal temperament).
+  String? tuningName;
+  List<double>? tuning;
+
+  static const filterTypes = ['LP 12', 'LP 24', 'HP', 'BP', 'Notch'];
+
+  Map<String, dynamic> toJson() => {
+        'filterOn': filterOn,
+        'filterType': filterType,
+        'cutoff': cutoff,
+        'resonance': resonance,
+        'keyTrack': keyTrack,
+        'filterEnv': filterEnv,
+        'drive': drive,
+        'modA': modA,
+        'modD': modD,
+        'modS': modS,
+        'modR': modR,
+        'lfos': [for (final l in lfos) l.toJson()],
+        'mods': [for (final m in mods) if (m.used) m.toJson() else null],
+        'poly': poly,
+        'mono': mono,
+        'glide': glide,
+        'bendRange': bendRange,
+        'mpe': mpe,
+        'mpeRange': mpeRange,
+        'delayTime': delayTime,
+        'delayFeedback': delayFeedback,
+        'delayMix': delayMix,
+        'reverbSize': reverbSize,
+        'reverbDamp': reverbDamp,
+        'reverbMix': reverbMix,
+        if (tuning != null) 'tuningName': tuningName,
+        if (tuning != null) 'tuning': tuning,
+      };
+
+  factory LiveSettings.fromJson(Map j) {
+    final d = LiveSettings();
+    double n(String k, double def, double lo, double hi) => ((j[k] as num?)?.toDouble() ?? def).clamp(lo, hi).toDouble();
+    int i(String k, int def, int lo, int hi) => ((j[k] as num?)?.toInt() ?? def).clamp(lo, hi);
+    final lfos = [for (final l in (j['lfos'] as List? ?? const [])) if (l is Map) LiveLfo.fromJson(l)];
+    final mods = [for (final m in (j['mods'] as List? ?? const [])) m is Map ? LiveMod.fromJson(m) : LiveMod()];
+    final t = j['tuning'];
+    final tuning = t is List && t.length == 128 ? [for (final x in t) (x as num).toDouble()] : null;
+    return LiveSettings(
+      filterOn: j['filterOn'] != false,
+      filterType: i('filterType', 0, 0, 4),
+      cutoff: n('cutoff', d.cutoff, 16, 20000),
+      resonance: n('resonance', d.resonance, 0, 1),
+      keyTrack: n('keyTrack', d.keyTrack, 0, 1),
+      filterEnv: n('filterEnv', 0, -6, 6),
+      drive: n('drive', 0, 0, 1),
+      modA: n('modA', d.modA, 0.001, 8),
+      modD: n('modD', d.modD, 0.01, 8),
+      modS: n('modS', 0, 0, 1),
+      modR: n('modR', d.modR, 0.01, 8),
+      lfos: [...lfos.take(2), for (var k = lfos.length; k < 2; k++) LiveLfo()],
+      mods: [...mods.take(8), for (var k = mods.length; k < 8; k++) LiveMod()],
+      poly: i('poly', 16, 1, 32),
+      mono: j['mono'] == true,
+      glide: n('glide', 0, 0, 2),
+      bendRange: i('bendRange', 2, 0, 24),
+      mpe: j['mpe'] == true,
+      mpeRange: i('mpeRange', 48, 1, 96),
+      delayTime: n('delayTime', d.delayTime, 0.02, 2),
+      delayFeedback: n('delayFeedback', d.delayFeedback, 0, 0.92),
+      delayMix: n('delayMix', 0, 0, 1),
+      reverbSize: n('reverbSize', d.reverbSize, 0, 1),
+      reverbDamp: n('reverbDamp', d.reverbDamp, 0, 1),
+      reverbMix: n('reverbMix', 0, 0, 1),
+      tuningName: tuning == null ? null : '${j['tuningName'] ?? 'Tuning'}',
+      tuning: tuning,
+    );
+  }
+}
+
+/// A low-frequency oscillator of the live engine.
+class LiveLfo {
+  LiveLfo({this.shape = 0, this.rate = 2, this.retrigger = false});
+
+  /// 0 sine, 1 triangle, 2 saw, 3 square, 4 random.
+  int shape;
+  double rate;
+
+  /// Each note starts it from the beginning (otherwise all notes share one).
+  bool retrigger;
+
+  static const shapes = ['Sine', 'Triangle', 'Saw', 'Square', 'Random'];
+
+  Map<String, dynamic> toJson() => {'shape': shape, 'rate': rate, 'retrigger': retrigger};
+
+  factory LiveLfo.fromJson(Map j) => LiveLfo(
+        shape: ((j['shape'] as num?)?.toInt() ?? 0).clamp(0, 4),
+        rate: ((j['rate'] as num?)?.toDouble() ?? 2).clamp(0.01, 30).toDouble(),
+        retrigger: j['retrigger'] == true,
+      );
+}
+
+/// One slot of the modulation matrix: [source] moves [destination] by [amount] (−1…1).
+class LiveMod {
+  LiveMod({this.source = 0, this.destination = 0, this.amount = 0.5});
+
+  int source;
+  int destination;
+  double amount;
+
+  bool get used => source != 0 && destination != 0;
+
+  static const sources = ['—', 'LFO 1', 'LFO 2', 'Mod env', 'Velocity', 'Key', 'Mod wheel', 'Pressure', 'Slide', 'Random'];
+  static const destinations = ['—', 'Pitch', 'Osc 1 pitch', 'Osc 2 pitch', 'Osc 1 shape', 'Osc 2 shape', 'Osc 1 level', 'Osc 2 level', 'Cutoff', 'Resonance', 'Volume', 'Pan', 'LFO 1 rate', 'LFO 2 rate', 'Noise'];
+
+  Map<String, dynamic> toJson() => {'src': source, 'dst': destination, 'amount': amount};
+
+  factory LiveMod.fromJson(Map j) => LiveMod(
+        source: ((j['src'] as num?)?.toInt() ?? 0).clamp(0, sources.length - 1),
+        destination: ((j['dst'] as num?)?.toInt() ?? 0).clamp(0, destinations.length - 1),
+        amount: ((j['amount'] as num?)?.toDouble() ?? 0.5).clamp(-1.0, 1.0).toDouble(),
+      );
+}

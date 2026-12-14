@@ -56,3 +56,6 @@ app.*.map.json
 /macos/Pods/
 /android/local.properties
 /android/.gradle/
+
+# Native libraries built locally (native/qsvst3, native/qssynth)
+native/*/build/

@@ -136,6 +136,9 @@ class SynthPatch {
     KeysFx? fx,
     this.liveOn = false,
     LiveSettings? live,
+    this.sceneB,
+    this.sceneMode = 0,
+    this.splitNote = 60,
   })  : oscs = [...(oscs ?? [SynthOsc(), SynthOsc(on: false, semi: 7, level: 0.5)]).take(3), for (var k = oscs?.length ?? 2; k < 3; k++) SynthOsc(on: false, octave: -1, level: 0.5)],
         fx = fx ?? KeysFx(),
         live = live ?? LiveSettings();
@@ -165,6 +168,20 @@ class SynthPatch {
   /// Played by the live engine (native/qssynth: Mac, Windows) instead of rendered notes: a
   /// filter on every note, modulation, MPE and microtuning, as set in [live].
   bool liveOn;
+
+  /// Scene B (live engine only): a second whole sound in the patch, played by [sceneMode]:
+  /// 0 single (only this one, scene A), 1 split (notes below [splitNote] play A, the rest B),
+  /// 2 layer (both on every note), 3 dual (MIDI channel 2 plays B, the others A).
+  SynthPatch? sceneB;
+  int sceneMode;
+  int splitNote;
+
+  static const sceneModes = ['Single', 'Split', 'Layer', 'Dual'];
+
+  bool get hasSceneB => sceneMode != 0 && sceneB != null;
+
+  /// Scene B, made from a copy of scene A the first time.
+  SynthPatch ensureSceneB() => sceneB ??= SynthPatch.fromJson({...toJson()..remove('sceneB'), 'id': '$id-b', 'name': 'B', 'sceneMode': 0})..liveOn = true;
   LiveSettings live;
 
   String get sound => 'synth:$id';
@@ -188,6 +205,9 @@ class SynthPatch {
         if (!fx.isEmpty) 'fx': fx.toJson(),
         if (liveOn) 'liveOn': true,
         'live': live.toJson(),
+        if (sceneB != null) 'sceneB': (sceneB!.toJson()..remove('sceneB')),
+        if (sceneMode != 0) 'sceneMode': sceneMode,
+        if (splitNote != 60) 'splitNote': splitNote,
       };
 
   /// Just what changes the rendered sound (not the name or the effects).
@@ -198,7 +218,10 @@ class SynthPatch {
     ..remove('fx')
     ..remove('release')
     ..remove('liveOn')
-    ..remove('live');
+    ..remove('live')
+    ..remove('sceneB')
+    ..remove('sceneMode')
+    ..remove('splitNote');
 
   factory SynthPatch.fromJson(Map j, {bool factory = false}) {
     double n(String k, double def, double lo, double hi) => ((j[k] as num?)?.toDouble() ?? def).clamp(lo, hi).toDouble();
@@ -221,6 +244,9 @@ class SynthPatch {
       fx: j['fx'] is Map ? KeysFx.fromJson(j['fx'] as Map) : null,
       liveOn: j['liveOn'] == true,
       live: j['live'] is Map ? LiveSettings.fromJson(j['live'] as Map) : null,
+      sceneB: j['sceneB'] is Map ? SynthPatch.fromJson(j['sceneB'] as Map) : null,
+      sceneMode: ((j['sceneMode'] as num?)?.toInt() ?? 0).clamp(0, sceneModes.length - 1),
+      splitNote: ((j['splitNote'] as num?)?.toInt() ?? 60).clamp(0, 127),
     );
   }
 

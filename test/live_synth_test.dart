@@ -104,6 +104,28 @@ void main() {
     expect(SynthWave.saw.offline, SynthWave.saw);
   });
 
+  test('scenes: B is a copy of A at first, kept with the patch, never in the rendered sound', () {
+    final p = SynthPatch.factoryPatches.first.copyWith(id: 's')..liveOn = true;
+    expect(p.hasSceneB, isFalse);
+    final b = p.ensureSceneB();
+    expect(b.oscs[0].wave, p.oscs[0].wave);
+    b.oscs[0].wave = SynthWave.alias;
+    b.live.cutoff = 500;
+    p
+      ..sceneMode = 1
+      ..splitNote = 55;
+    expect(p.hasSceneB, isTrue);
+    final back = SynthPatch.fromJson(p.toJson());
+    expect(back.toJson(), p.toJson());
+    expect(back.sceneB!.oscs[0].wave, SynthWave.alias);
+    expect(back.sceneB!.live.cutoff, 500);
+    expect(back.splitNote, 55);
+    expect(back.sceneB!.sceneB, isNull);
+    expect(p.soundJson().containsKey('sceneB'), isFalse);
+    // A copy of the patch (a factory patch's first edit) keeps scene B.
+    expect(p.copyWith(id: 't').sceneB!.live.cutoff, 500);
+  });
+
   test('MIDI learn: the next knob moved turns the macro, sustain is never taken', () {
     final m = MacroBank.to;
     m.learn(2);
@@ -127,7 +149,15 @@ void main() {
         ..live.mods[1] = LiveMod(source: LiveMod.sources.indexOf('Macro 1'), destination: LiveMod.destinations.indexOf('Cutoff 2'), amount: 0.5)
         ..live.f2On = true
         ..live.lfos[4].shape = 5
-        ..live.rack[0] = LiveFx(type: 1 + SynthPatch.factoryPatches.indexOf(p) % 7, mix: 0.6));
+        ..live.rack[0] = LiveFx(type: 1 + SynthPatch.factoryPatches.indexOf(p) % 7, mix: 0.6)
+        ..sceneMode = SynthPatch.factoryPatches.indexOf(p) % 4);
+      p.ensureSceneB();
+      i.apply(p); // scene B joins
+      i.noteOnCh(1, 40, 100);
+      i.noteOnCh(1, 80, 100);
+      i.noteOffCh(1, 40);
+      i.noteOffCh(1, 80);
+      i.apply(p..sceneMode = 0); // and leaves
       i.volume = 0; // silent: this only checks the calls
       i.noteOnCh(1, 60, 100);
       i.pressureCh(1, 90);

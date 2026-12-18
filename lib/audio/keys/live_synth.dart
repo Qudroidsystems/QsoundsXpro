@@ -111,7 +111,9 @@ const _filterRoute = 106, _shaperType = 107, _shaperDrive = 108;
 /// A synth patch played live by the native engine: every note filtered and modulated as it
 /// plays, with MPE (per-note bend, pressure and slide) and microtuning.
 class LiveSynthInstrument extends KeysInstrument {
-  LiveSynthInstrument._(this._lib, this._id, this.name);
+  LiveSynthInstrument._(this._lib, int id, this.name) : _a = _Engine(id) {
+    _e = _a;
+  }
 
   static LiveSynthInstrument create(SynthPatch p) {
     final lib = QsSynthLib.instance;
@@ -124,7 +126,12 @@ class LiveSynthInstrument extends KeysInstrument {
   }
 
   final QsSynthLib _lib;
-  final int _id;
+
+  /// Scene A, and scene B while the patch uses it; [_e] is the one being set up.
+  final _Engine _a;
+  _Engine? _b;
+  late _Engine _e;
+  int _mode = 0, _split = 60;
   bool _gone = false;
 
   @override
@@ -134,25 +141,45 @@ class LiveSynthInstrument extends KeysInstrument {
   String get source => 'synth';
 
   double _layerVolume = 0.8;
-  String? _tuningKey;
-  String? _msegKey;
-  final _stepsKeys = List<String?>.filled(6, null);
   Worker? _macros;
+
+  List<_Engine> get _engines => [_a, if (_b != null) _b!];
 
   void _sendMacros() {
     final m = MacroBank.to.values;
-    for (var k = 0; k < MacroBank.count; k++) {
-      _p(_macro + k, m[k]);
+    for (final e in _engines) {
+      for (var k = 0; k < MacroBank.count; k++) {
+        if (!_gone) _lib._param(e.id, _macro + k, m[k]);
+      }
     }
   }
 
   void _p(int id, double v) {
-    if (!_gone) _lib._param(_id, id, v);
+    if (!_gone) _lib._param(_e.id, id, v);
   }
 
-  /// Sends the whole patch (cheap: a few dozen numbers). Called again on every edit.
+  /// Sends the whole patch (cheap: a few dozen numbers per scene). Called again on every edit.
   void apply(SynthPatch p) {
     if (_gone) return;
+    _mode = p.sceneMode;
+    _split = p.splitNote;
+    _e = _a;
+    _applyOne(p);
+    if (p.hasSceneB) {
+      _e = _b ??= _Engine(_lib.create());
+      _applyOne(p.sceneB!);
+    } else if (_b != null) {
+      final gone = _b!;
+      _b = null;
+      _lib._allOff(gone.id);
+      Future<void>.delayed(const Duration(milliseconds: 400), () => _lib._destroy(gone.id));
+    }
+    _e = _a;
+    _sendMacros();
+  }
+
+  /// Sends one scene's sound to the engine [_e].
+  void _applyOne(SynthPatch p) {
     final l = p.live;
     _p(_volume, _layerVolume);
     _p(_poly, l.poly.toDouble());
@@ -220,20 +247,19 @@ class LiveSynthInstrument extends KeysInstrument {
       _p(b + 2, lfo.retrigger ? 1 : 0);
       _p(b + 3, lfo.sync);
       final key = lfo.steps.join(',');
-      if (key != _stepsKeys[k] && _lib._steps != null && lfo.steps.isNotEmpty) {
-        _stepsKeys[k] = key;
+      if (key != _e.stepsKeys[k] && _lib._steps != null && lfo.steps.isNotEmpty) {
+        _e.stepsKeys[k] = key;
         final buf = malloc<Float>(lfo.steps.length);
         for (var i = 0; i < lfo.steps.length; i++) {
           buf[i] = lfo.steps[i];
         }
-        _lib._steps(_id, k, buf, lfo.steps.length);
+        _lib._steps(_e.id, k, buf, lfo.steps.length);
         malloc.free(buf);
       }
     }
-    _sendMacros();
     for (var k = 0; k < 8; k++) {
       final m = l.mods[k];
-      _lib._mod(_id, k, m.source, m.destination, m.amount);
+      _lib._mod(_e.id, k, m.source, m.destination, m.amount);
     }
     _p(_delayTime, l.delayTime);
     _p(_delayFb, l.delayFeedback);
@@ -245,35 +271,57 @@ class LiveSynthInstrument extends KeysInstrument {
     _p(_msegLoop, l.msegLoop ? 1 : 0);
     final pts = l.mseg.take(32).toList();
     final msegKey = [for (final m in pts) '${m.x},${m.y}'].join(';');
-    if (msegKey != _msegKey && pts.length >= 2) {
-      _msegKey = msegKey;
+    if (msegKey != _e.msegKey && pts.length >= 2) {
+      _e.msegKey = msegKey;
       final buf = malloc<Float>(pts.length * 2);
       for (var k = 0; k < pts.length; k++) {
         buf[k * 2] = pts[k].x;
         buf[k * 2 + 1] = pts[k].y;
       }
-      _lib._mseg(_id, buf, pts.length);
+      _lib._mseg(_e.id, buf, pts.length);
       malloc.free(buf);
     }
     final key = l.tuning == null ? '' : '${l.tuningName}${l.tuning!.first}${l.tuning!.last}';
-    if (key != _tuningKey) {
-      _tuningKey = key;
+    if (key != _e.tuningKey) {
+      _e.tuningKey = key;
       final t = l.tuning;
       if (t == null) {
-        _lib._tuning(_id, nullptr);
+        _lib._tuning(_e.id, nullptr);
       } else {
         final buf = malloc<Float>(128);
         for (var n = 0; n < 128; n++) {
           buf[n] = t[n];
         }
-        _lib._tuning(_id, buf);
+        _lib._tuning(_e.id, buf);
         malloc.free(buf);
       }
     }
   }
 
-  void _midi(int status, int a, int b) {
-    if (!_gone) _lib._midi(_id, status, a, b);
+  /// Which scenes a note goes to.
+  Iterable<_Engine> _route(int channel, int note) {
+    final b = _b;
+    if (b == null) return [_a];
+    switch (_mode) {
+      case 1:
+        return [note < _split ? _a : b];
+      case 2:
+        return [_a, b];
+      case 3:
+        return [channel == 1 ? b : _a];
+      default:
+        return [_a];
+    }
+  }
+
+  void _midi(int id, int status, int a, int b) {
+    if (!_gone) _lib._midi(id, status, a, b);
+  }
+
+  void _all(int status, int a, int b) {
+    for (final e in _engines) {
+      _midi(e.id, status, a, b);
+    }
   }
 
   @override
@@ -281,29 +329,40 @@ class LiveSynthInstrument extends KeysInstrument {
   @override
   void noteOff(int note) => noteOffCh(0, note);
   @override
-  void noteOnCh(int channel, int note, int velocity) => _midi(0x90 | (channel & 15), note, velocity);
+  void noteOnCh(int channel, int note, int velocity) {
+    for (final e in _route(channel, note)) {
+      _midi(e.id, 0x90 | (channel & 15), note, velocity);
+    }
+  }
+
+  // A note off goes to both scenes, so a note still ends if the split moved while it was held.
   @override
-  void noteOffCh(int channel, int note) => _midi(0x80 | (channel & 15), note, 0);
+  void noteOffCh(int channel, int note) => _all(0x80 | (channel & 15), note, 0);
   @override
   void controller(int number, int value) => controllerCh(0, number, value);
   @override
-  void controllerCh(int channel, int number, int value) => _midi(0xB0 | (channel & 15), number, value);
+  void controllerCh(int channel, int number, int value) => _all(0xB0 | (channel & 15), number, value);
   @override
   void pitchBend(int value) => pitchBendCh(0, value);
   @override
-  void pitchBendCh(int channel, int value) => _midi(0xE0 | (channel & 15), value & 127, (value >> 7) & 127);
+  void pitchBendCh(int channel, int value) => _all(0xE0 | (channel & 15), value & 127, (value >> 7) & 127);
   @override
-  void pressureCh(int channel, int value) => _midi(0xD0 | (channel & 15), value, 0);
+  void pressureCh(int channel, int value) => _all(0xD0 | (channel & 15), value, 0);
 
   @override
   void allNotesOff() {
-    if (!_gone) _lib._allOff(_id);
+    if (_gone) return;
+    for (final e in _engines) {
+      _lib._allOff(e.id);
+    }
   }
 
   @override
   set volume(double v) {
     _layerVolume = v.clamp(0.0, 1.5);
-    _p(_volume, _layerVolume);
+    for (final e in _engines) {
+      if (!_gone) _lib._param(e.id, _volume, _layerVolume);
+    }
   }
 
   @override
@@ -313,10 +372,21 @@ class LiveSynthInstrument extends KeysInstrument {
     allNotesOff();
     await Future<void>.delayed(const Duration(milliseconds: 60));
     _gone = true;
-    try {
-      _lib._destroy(_id);
-    } catch (e) {
-      CrashLog.note('Live synth not closed: $e');
+    for (final e in _engines) {
+      try {
+        _lib._destroy(e.id);
+      } catch (err) {
+        CrashLog.note('Live synth not closed: $err');
+      }
     }
   }
+}
+
+/// One engine instance (a scene) and what was last sent to it.
+class _Engine {
+  _Engine(this.id);
+
+  final int id;
+  String? tuningKey, msegKey;
+  final stepsKeys = List<String?>.filled(6, null);
 }

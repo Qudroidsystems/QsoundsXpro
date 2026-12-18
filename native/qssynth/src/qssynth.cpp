@@ -5,8 +5,10 @@
 // of instances is guarded by a mutex that the audio thread only try-locks (a block of silence is
 // better than a glitch while an instance is being added or removed).
 //
-// Signal path per note: 2 oscillators (each up to 7 unison voices, spread across the stereo field)
-// + sub + noise → drive → filter → amp envelope → pan. Per instance: delay → reverb → volume.
+// Signal path per note: 3 oscillators (each up to 7 unison voices, spread across the stereo field;
+// FM, hard sync and ring modulation between them) + sub + noise → drive → filter 1 and filter 2
+// (serial, parallel or stereo) with a waveshaper → amp envelope → pan. Per instance: delay →
+// reverb → volume.
 // Modulation is computed every 32 samples (control rate); audio is per sample.
 
 #include "qssynth.h"
@@ -32,6 +34,7 @@ constexpr float kPi = 3.14159265358979f;
 constexpr int kControl = 32;      // samples between modulation updates
 constexpr int kMaxVoices = 32;
 constexpr int kMaxUnison = 7;
+constexpr int kOscs = 3;
 
 std::string g_error;
 void setError(const std::string& e) { g_error = e; }
@@ -170,9 +173,179 @@ struct Svf {
 	}
 };
 
-float lfoWave(int shape, float phase, float& hold, float prevPhase, std::minstd_rand& rng)
+// One of a note's two filters: every type's state, for both sides.
+constexpr int kVowels = 5;
+constexpr float kFormants[kVowels][3] = {{730, 1090, 2440}, {530, 1840, 2480}, {270, 2290, 3010}, {570, 840, 2410}, {300, 870, 2240}};
+struct FilterState {
+	Svf s1[2], s2[2];        // the SVF types (two stages for 24 dB)
+	float ladder[2][4] = {}; // the ladder's four one-pole stages
+	float ladderOut[2] = {};
+	Svf vowel[2][3];         // three formants
+	std::vector<float> comb[2];
+	int combPos[2] = {};
+	void reset()
+	{
+		for (int c = 0; c < 2; c++) {
+			s1[c] = s2[c] = Svf{};
+			for (auto& x : ladder[c]) x = 0;
+			ladderOut[c] = 0;
+			for (auto& f : vowel[c]) f = Svf{};
+			std::fill(comb[c].begin(), comb[c].end(), 0.f);
+		}
+		combPos[0] = combPos[1] = 0;
+	}
+};
+
+// A filter's coefficients for one control block.
+struct FilterCoefs {
+	bool on = false;
+	int type = 0;
+	float a1 = 0, a2 = 0, a3 = 0, k = 2;  // SVF stage 1 (resonant)
+	float b1 = 0, b2 = 0, b3 = 0;         // SVF stage 2 (Butterworth, for 24 dB)
+	float G = 0, fb = 0;                  // ladder: one-pole gain, feedback
+	float delay = 1, combFb = 0;          // comb: delay in samples, feedback
+	float va1[3] = {}, va2[3] = {}, va3[3] = {}, vk = 1;  // vowel formants
+
+	static void svf(float hz, float rate, float k, float& a1, float& a2, float& a3)
+	{
+		const float g = std::tan(kPi * std::clamp(hz, 16.f, rate * 0.45f) / rate);
+		a1 = 1.f / (1.f + g * (g + k));
+		a2 = g * a1;
+		a3 = g * a2;
+	}
+
+	void set(int t, float cutoff, float res, float rate, int combMax)
+	{
+		type = std::clamp(t, 0, 9);
+		cutoff = std::clamp(cutoff, 16.f, rate * 0.45f);
+		res = std::clamp(res, 0.f, 1.f);
+		constexpr float k2 = 1.41421356f;
+		switch (type) {
+		case 5: {
+			const float g = std::tan(kPi * cutoff / rate);
+			G = g / (1.f + g);
+			fb = res * 4.2f;
+			break;
+		}
+		case 7:
+		case 8:
+			delay = std::clamp(rate / cutoff, 2.f, static_cast<float>(combMax - 2));
+			combFb = (type == 7 ? 1.f : -1.f) * res * 0.97f;
+			break;
+		case 9: {
+			// Where the cutoff sits between 16 Hz and 20 kHz picks the vowel.
+			const float pos = std::clamp(std::log2(cutoff / 16.f) / std::log2(20000.f / 16.f), 0.f, 1.f) * (kVowels - 1);
+			const int v0 = std::min(kVowels - 2, static_cast<int>(pos));
+			const float w = pos - v0;
+			vk = 0.5f - 0.42f * res;
+			for (int f = 0; f < 3; f++) {
+				const float hz = kFormants[v0][f] * (1 - w) + kFormants[v0 + 1][f] * w;
+				svf(hz, rate, vk, va1[f], va2[f], va3[f]);
+			}
+			break;
+		}
+		default:
+			k = 2.f - 1.96f * res;
+			svf(cutoff, rate, k, a1, a2, a3);
+			svf(cutoff, rate, k2, b1, b2, b3);
+		}
+	}
+
+	float tick(FilterState& st, int c, float x) const
+	{
+		float lp, bp, hp;
+		switch (type) {
+		case 0: st.s1[c].tick(x, a1, a2, a3, lp, bp, hp, k); return lp;
+		case 1: {
+			st.s1[c].tick(x, a1, a2, a3, lp, bp, hp, k);
+			float lp2, bp2, hp2;
+			st.s2[c].tick(lp, b1, b2, b3, lp2, bp2, hp2, 1.41421356f);
+			return lp2;
+		}
+		case 2: st.s1[c].tick(x, a1, a2, a3, lp, bp, hp, k); return hp;
+		case 3: st.s1[c].tick(x, a1, a2, a3, lp, bp, hp, k); return bp;
+		case 4: st.s1[c].tick(x, a1, a2, a3, lp, bp, hp, k); return x - k * bp;
+		case 5: {
+			// Four one-pole stages with a soft-clipped feedback loop; the input is boosted as the
+			// resonance rises so the bass doesn't vanish.
+			float in = std::tanh((x - fb * st.ladderOut[c]) * (1.f + fb * 0.25f));
+			for (int i = 0; i < 4; i++) {
+				const float v = (in - st.ladder[c][i]) * G;
+				const float y = v + st.ladder[c][i];
+				st.ladder[c][i] = y + v;
+				in = y;
+			}
+			st.ladderOut[c] = in;
+			return in;
+		}
+		case 6: {
+			st.s1[c].tick(x, a1, a2, a3, lp, bp, hp, k);
+			float lp2, bp2, hp2;
+			st.s2[c].tick(hp, b1, b2, b3, lp2, bp2, hp2, 1.41421356f);
+			return hp2;
+		}
+		case 7:
+		case 8: {
+			auto& b = st.comb[c];
+			const int n = static_cast<int>(b.size());
+			if (n < 4) return x;
+			int& pos = st.combPos[c];
+			float rp = pos - delay;
+			if (rp < 0) rp += n;
+			const int i0 = static_cast<int>(rp);
+			const float fr = rp - i0;
+			const float d = b[i0] + (b[(i0 + 1) % n] - b[i0]) * fr;
+			const float y = x + combFb * d;
+			b[pos] = std::clamp(y, -4.f, 4.f);
+			pos = (pos + 1) % n;
+			return (x + d * (combFb >= 0 ? 1.f : -1.f)) * 0.5f;
+		}
+		default: {
+			float out = 0;
+			const float gain[3] = {1.f, 0.6f, 0.35f};
+			for (int f = 0; f < 3; f++) {
+				st.vowel[c][f].tick(x, va1[f], va2[f], va3[f], lp, bp, hp, vk);
+				out += bp * gain[f];
+			}
+			return out * 1.6f;
+		}
+		}
+	}
+};
+
+// The waveshaper: 0 off, 1 soft, 2 hard clip, 3 asymmetric, 4 sine fold, 5 digital.
+inline float shape(int type, float x, float drive)
+{
+	if (type <= 0) return x;
+	const float g = std::pow(10.f, drive * 30.f / 20.f);  // up to +30 dB into the shaper
+	const float y = x * g;
+	switch (type) {
+	case 1: return std::tanh(y);
+	case 2: return std::clamp(y, -1.f, 1.f);
+	case 3: return y >= 0 ? std::tanh(y) : std::tanh(y * 0.4f) * 1.6f;
+	case 4: return std::sin(std::clamp(y, -8.f, 8.f) * kPi * 0.5f);
+	default: {
+		const float steps = std::pow(2.f, 8.f - drive * 6.f);
+		return std::round(std::clamp(x * (1 + drive * 3), -1.f, 1.f) * steps) / steps;
+	}
+	}
+}
+
+constexpr int kLfos = QS_LFOS;
+inline int lfoBase(int l) { return l < 2 ? QS_LFO + l * 4 : QS_LFO3 + (l - 2) * 4; }
+
+// A step sequence: up to QS_LFO_STEPS values, read as stairs across the cycle.
+struct Steps {
+	float v[QS_LFO_STEPS] = {1, -1, 0.5f, -0.5f, 1, -1, 0.5f, -0.5f, 1, -1, 0.5f, -0.5f, 1, -1, 0.5f, -0.5f};
+	int count = 8;
+};
+
+float lfoWave(int shape, float phase, float& hold, float prevPhase, std::minstd_rand& rng, const Steps* steps = nullptr)
 {
 	switch (shape) {
+	case 5:
+		if (!steps || steps->count < 1) return 0;
+		return steps->v[std::min(steps->count - 1, static_cast<int>(phase * steps->count))];
 	case 0: return std::sin(2 * kPi * phase);
 	case 1: return 1.f - 4.f * std::fabs(phase - 0.5f);
 	case 2: return 2.f * phase - 1.f;
@@ -243,6 +416,267 @@ struct Reverb {
 	}
 };
 
+// ---------------------------------------------------------------- the effects rack
+
+struct Biquad {
+	float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+	float z1[2] = {}, z2[2] = {};
+	float tick(float x, int c)
+	{
+		const float y = b0 * x + z1[c];
+		z1[c] = b1 * x - a1 * y + z2[c];
+		z2[c] = b2 * x - a2 * y;
+		return y;
+	}
+	// RBJ cookbook: 0 low shelf, 1 peak, 2 high shelf, 3 low-pass, 4 high-pass.
+	void set(int kind, float hz, float q, float db, float rate)
+	{
+		const float A = std::pow(10.f, db / 40.f), w = 2 * kPi * std::clamp(hz, 10.f, rate * 0.45f) / rate;
+		const float cs = std::cos(w), sn = std::sin(w), alpha = sn / (2 * q);
+		float B0, B1, B2, A0, A1, A2;
+		switch (kind) {
+		case 0: {
+			const float sq = 2 * std::sqrt(A) * alpha;
+			B0 = A * ((A + 1) - (A - 1) * cs + sq); B1 = 2 * A * ((A - 1) - (A + 1) * cs); B2 = A * ((A + 1) - (A - 1) * cs - sq);
+			A0 = (A + 1) + (A - 1) * cs + sq; A1 = -2 * ((A - 1) + (A + 1) * cs); A2 = (A + 1) + (A - 1) * cs - sq;
+			break;
+		}
+		case 2: {
+			const float sq = 2 * std::sqrt(A) * alpha;
+			B0 = A * ((A + 1) + (A - 1) * cs + sq); B1 = -2 * A * ((A - 1) + (A + 1) * cs); B2 = A * ((A + 1) + (A - 1) * cs - sq);
+			A0 = (A + 1) - (A - 1) * cs + sq; A1 = 2 * ((A - 1) - (A + 1) * cs); A2 = (A + 1) - (A - 1) * cs - sq;
+			break;
+		}
+		case 3: B0 = (1 - cs) / 2; B1 = 1 - cs; B2 = B0; A0 = 1 + alpha; A1 = -2 * cs; A2 = 1 - alpha; break;
+		case 4: B0 = (1 + cs) / 2; B1 = -(1 + cs); B2 = B0; A0 = 1 + alpha; A1 = -2 * cs; A2 = 1 - alpha; break;
+		default: B0 = 1 + alpha * A; B1 = -2 * cs; B2 = 1 - alpha * A; A0 = 1 + alpha / A; A1 = -2 * cs; A2 = 1 - alpha / A;
+		}
+		b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
+	}
+};
+
+// A stereo delay line read at a fractional, moving position.
+struct ModDelay {
+	std::vector<float> b[2];
+	int pos = 0;
+	void init(int n) { b[0].assign(n, 0.f); b[1].assign(n, 0.f); pos = 0; }
+	float read(int c, float samples) const
+	{
+		const int n = static_cast<int>(b[c].size());
+		float rp = pos - std::clamp(samples, 1.f, static_cast<float>(n - 2));
+		if (rp < 0) rp += n;
+		const int i = static_cast<int>(rp);
+		const float f = rp - i;
+		return b[c][i] + (b[c][(i + 1) % n] - b[c][i]) * f;
+	}
+	void write(float l, float r)
+	{
+		b[0][pos] = l;
+		b[1][pos] = r;
+		if (++pos >= static_cast<int>(b[0].size())) pos = 0;
+	}
+};
+
+// 90° phase difference across the audio band: two chains of first-order all-passes (the
+// classic coefficients for a Hilbert pair), for the frequency shifter.
+struct Hilbert {
+	static constexpr float kA[4] = {0.6923878f, 0.9360654322959f, 0.9882295226860f, 0.9987488452737f};
+	static constexpr float kB[4] = {0.4021921162426f, 0.8561710882420f, 0.9722909545651f, 0.9952884791278f};
+	float xa[4][2] = {}, ya[4][2] = {}, xb[4][2] = {}, yb[4][2] = {}, delayB = 0;
+	void tick(float x, float& re, float& im)
+	{
+		float a = x, b = x;
+		for (int i = 0; i < 4; i++) {
+			const float ya0 = kA[i] * kA[i] * (a + ya[i][1]) - xa[i][1];
+			xa[i][1] = xa[i][0]; xa[i][0] = a;
+			ya[i][1] = ya[i][0]; ya[i][0] = ya0;
+			a = ya0;
+			const float yb0 = kB[i] * kB[i] * (b + yb[i][1]) - xb[i][1];
+			xb[i][1] = xb[i][0]; xb[i][0] = b;
+			yb[i][1] = yb[i][0]; yb[i][0] = yb0;
+			b = yb0;
+		}
+		re = a;
+		im = delayB;  // the second chain one sample late lines the two up at 90°
+		delayB = b;
+	}
+};
+
+struct FxSlot {
+	int type = 0;
+	float lfo = 0;
+	// phaser
+	float apState[2][12] = {}, phFb[2] = {};
+	// flanger, chorus, rotary
+	ModDelay md;
+	float flFb[2] = {};
+	float rotSpeed = 0.8f, hornPhase = 0, drumPhase = 0;
+	Biquad split;  // rotary crossover (low-pass; the horn gets the rest)
+	// distortion, EQ
+	Biquad tone, eq[3];
+	// freq shifter
+	Hilbert hil[2];
+	float shPhase = 0, shFb[2] = {};
+
+	void init(double rate) { md.init(static_cast<int>(rate * 0.05) + 8); }
+	void reset()
+	{
+		for (auto& c : apState)
+			for (auto& x : c) x = 0;
+		phFb[0] = phFb[1] = flFb[0] = flFb[1] = shFb[0] = shFb[1] = 0;
+		std::fill(md.b[0].begin(), md.b[0].end(), 0.f);
+		std::fill(md.b[1].begin(), md.b[1].end(), 0.f);
+		split = tone = Biquad{};
+		for (auto& e : eq) e = Biquad{};
+		hil[0] = hil[1] = Hilbert{};
+	}
+
+	// One block, in place. p: mix, a, b, c, d.
+	void process(float* L, float* R, int n, float mix, float a, float b, float c, float d, float rate)
+	{
+		if (mix <= 0.0005f) return;
+		const float fr = rate;
+		auto lfoHz = [](float k) { return 0.05f * std::pow(160.f, k); };  // 0.05 .. 8 Hz
+		switch (type) {
+		case 1: {  // phaser
+			const int stages = d < 0.34f ? 4 : d < 0.67f ? 8 : 12;
+			const float inc = lfoHz(a) / fr, fb = c * 0.9f;
+			for (int i = 0; i < n; i++) {
+				lfo += inc;
+				if (lfo >= 1) lfo -= 1;
+				for (int ch = 0; ch < 2; ch++) {
+					const float ph = lfo + (ch ? 0.25f : 0.f);
+					const float m = 0.5f + 0.5f * std::sin(2 * kPi * ph);
+					const float hz = 200.f * std::pow(2.f, m * b * 5.f);  // up to 6.4 kHz
+					const float t = std::tan(kPi * std::min(hz, fr * 0.45f) / fr);
+					const float co = (t - 1) / (t + 1);
+					float* x = ch ? R : L;
+					float y = x[i] + phFb[ch] * fb;
+					for (int s2 = 0; s2 < stages; s2++) {
+						const float o = co * y + apState[ch][s2];
+						apState[ch][s2] = y - co * o;
+						y = o;
+					}
+					phFb[ch] = y;
+					x[i] = x[i] * (1 - mix * 0.5f) + y * mix * 0.5f;
+				}
+			}
+			break;
+		}
+		case 2:    // flanger
+		case 3: {  // chorus
+			const bool fl = type == 2;
+			const float inc = lfoHz(a) / fr * (fl ? 1.f : 0.6f);
+			const float base = fl ? (0.5f + d * 9.5f) * fr / 1000 : (6 + d * 20) * fr / 1000;
+			const float depth = fl ? base * 0.9f * b : (0.3f + b * 5.f) * fr / 1000;
+			const float fb = fl ? (c - 0.5f) * 1.9f : 0.f;
+			for (int i = 0; i < n; i++) {
+				lfo += inc;
+				if (lfo >= 1) lfo -= 1;
+				float out[2];
+				for (int ch = 0; ch < 2; ch++) {
+					if (fl) {
+						const float m = 0.5f + 0.5f * std::sin(2 * kPi * (lfo + ch * 0.25f));
+						out[ch] = md.read(ch, base - depth * m);
+					} else {
+						// Three voices, spread across the field by C.
+						float acc = 0;
+						for (int v = 0; v < 3; v++) {
+							const float m = std::sin(2 * kPi * (lfo + v / 3.f + ch * 0.5f * c));
+							acc += md.read(ch, base + depth * m);
+						}
+						out[ch] = acc / 3.f;
+					}
+				}
+				md.write(L[i] + out[0] * fb, R[i] + out[1] * fb);
+				L[i] = L[i] * (1 - mix * 0.5f) + out[0] * mix * (fl ? 0.7f : 1.f);
+				R[i] = R[i] * (1 - mix * 0.5f) + out[1] * mix * (fl ? 0.7f : 1.f);
+			}
+			break;
+		}
+		case 4: {  // rotary speaker
+			split.set(3, 800, 0.707f, 0, fr);
+			const float target = 0.8f + a * 5.9f;  // chorale 0.8 Hz .. tremolo 6.7 Hz
+			const float drive = 1 + b * 8;
+			const float width = d;
+			for (int i = 0; i < n; i++) {
+				rotSpeed += (target - rotSpeed) * (target > rotSpeed ? 1.2f : 0.6f) / fr;  // spins up faster than down
+				hornPhase += rotSpeed / fr;
+				drumPhase += rotSpeed * 0.85f / fr;
+				hornPhase -= std::floor(hornPhase);
+				drumPhase -= std::floor(drumPhase);
+				const float in = std::tanh((L[i] + R[i]) * 0.5f * drive) / std::tanh(drive);
+				const float low = split.tick(in, 0), high = in - low;
+				const float hs = std::sin(2 * kPi * hornPhase), hc = std::cos(2 * kPi * hornPhase);
+				const float ds = std::sin(2 * kPi * drumPhase);
+				md.write(high, high);
+				const float horn = md.read(0, (1.2f + 0.6f * hs) * fr / 1000) * (0.75f + 0.25f * hc);
+				const float drum = low * (0.8f + 0.2f * ds);
+				// The horn swings across the field with its rotation; the drum a little.
+				const float hornL = horn * (1 + width * hs) * 0.5f, hornR = horn * (1 - width * hs) * 0.5f;
+				const float drumL = drum * (1 + width * ds * 0.3f) * 0.5f, drumR = drum * (1 - width * ds * 0.3f) * 0.5f;
+				const float bal = c;
+				const float l = (hornL * bal + drumL * (1 - bal)) * 1.4f;
+				const float r = (hornR * bal + drumR * (1 - bal)) * 1.4f;
+				L[i] = L[i] * (1 - mix) + l * mix;
+				R[i] = R[i] * (1 - mix) + r * mix;
+			}
+			break;
+		}
+		case 5: {  // distortion
+			const float g = std::pow(10.f, a * 36.f / 20.f);
+			tone.set(3, 800.f * std::pow(2.f, b * 4.5f), 0.707f, 0, fr);
+			const int kind = c < 0.34f ? 0 : c < 0.67f ? 1 : 2;
+			const float out = std::pow(10.f, (d - 0.5f) * 24.f / 20.f) / (1 + a * 1.5f);
+			for (int i = 0; i < n; i++)
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float y = x[i] * g;
+					y = kind == 0 ? std::tanh(y) : kind == 1 ? std::clamp(y, -1.f, 1.f) : std::sin(std::clamp(y, -8.f, 8.f) * kPi * 0.5f);
+					y = tone.tick(y, ch) * out;
+					x[i] = x[i] * (1 - mix) + y * mix;
+				}
+			break;
+		}
+		case 6: {  // EQ
+			eq[0].set(0, 120, 0.707f, (a - 0.5f) * 24, fr);
+			eq[1].set(1, 200.f * std::pow(25.f, c), 0.9f, (b - 0.5f) * 24, fr);
+			eq[2].set(2, 6000, 0.707f, (d - 0.5f) * 24, fr);
+			for (int i = 0; i < n; i++)
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float y = x[i];
+					for (auto& e : eq) y = e.tick(y, ch);
+					x[i] = x[i] * (1 - mix) + y * mix;
+				}
+			break;
+		}
+		case 7: {  // frequency shifter
+			const float k = (a - 0.5f) * 2;
+			const float hz = (k >= 0 ? 1.f : -1.f) * k * k * 1000.f;
+			const float fb = b * 0.8f;
+			for (int i = 0; i < n; i++) {
+				shPhase += hz / fr;
+				shPhase -= std::floor(shPhase);
+				const float cs = std::cos(2 * kPi * shPhase), sn = std::sin(2 * kPi * shPhase);
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float re, im;
+					hil[ch].tick(x[i] + shFb[ch] * fb, re, im);
+					// Up for the left; the right goes the other way as C rises.
+					const float dir = ch == 1 ? 1 - 2 * c : 1.f;
+					const float y = re * cs + dir * im * sn;
+					shFb[ch] = y;
+					x[i] = x[i] * (1 - mix) + y * mix;
+				}
+			}
+			break;
+		}
+		default: break;
+		}
+	}
+};
+
 // ---------------------------------------------------------------- the synth
 
 struct Mod {
@@ -265,13 +699,14 @@ struct Voice {
 	float target = 0;
 	float random = 0;
 	Env amp, mod;
-	float phase[2][kMaxUnison] = {};
+	float phase[kOscs][kMaxUnison] = {};
 	float subPhase = 0;
-	float bright[2][kMaxUnison] = {};
-	float fmPhase[2][kMaxUnison] = {};
-	float lfoPhase[2] = {}, lfoPrev[2] = {}, lfoHold[2] = {};
+	float bright[kOscs][kMaxUnison] = {};  // the saw's brightness filter; S&H noise's held value
+	float fmPhase[kOscs][kMaxUnison] = {};
+	bool wrapped[kMaxUnison] = {};         // osc 1's unison voices that started a cycle (for sync)
+	float lfoPhase[kLfos] = {}, lfoPrev[kLfos] = {}, lfoHold[kLfos] = {};
 	float msegTime = 0;  // seconds since the note started
-	Svf f1L, f2L, f1R, f2R;
+	FilterState filter[2];
 	float noiseLp = 0;
 	float lastAmp = 0;
 };
@@ -306,11 +741,30 @@ struct Synth {
 	std::minstd_rand rng{12345};
 
 	// Global LFOs (when not retriggered per note).
-	float lfoPhase[2] = {}, lfoPrev[2] = {}, lfoHold[2] = {};
+	float lfoPhase[kLfos] = {}, lfoPrev[kLfos] = {}, lfoHold[kLfos] = {};
+
+	// The LFOs' step sequences, handed over like the tuning.
+	std::array<Steps, kLfos> steps{}, pendingSteps{};
+	std::atomic<bool> stepsDirty{false};
+	std::mutex stepsLock;
+
+	// The newest note's modulation of the effects (they are shared by all notes).
+	float fxDelayMod = 0, fxReverbMod = 0;
+	uint64_t newestAge = 0;
+
+	// An LFO's rate in Hz: free, or synced to the tempo.
+	float lfoRate(int l) const
+	{
+		const int b = lfoBase(l);
+		const float sync = P(b + QS_LFO_SYNC);
+		if (sync > 0.001f) return std::clamp(P(QS_TEMPO), 20.f, 400.f) / 60.f / sync;
+		return P(b + QS_LFO_RATE);
+	}
 
 	std::vector<float> delayL, delayR;
 	int delayPos = 0;
 	Reverb reverb;
+	std::array<FxSlot, QS_FX_SLOTS> fx;
 	bool live = false;
 
 	explicit Synth(double sampleRate) : rate(sampleRate > 0 ? sampleRate : 48000)
@@ -321,6 +775,10 @@ struct Synth {
 		delayL.assign(static_cast<size_t>(rate * 2.1), 0.f);
 		delayR.assign(static_cast<size_t>(rate * 2.1), 0.f);
 		reverb.init(rate);
+		for (auto& f : fx) f.init(rate);
+		for (auto& v : voices)
+			for (auto& f : v.filter)
+				for (auto& c : f.comb) c.assign(static_cast<size_t>(rate / 16.0) + 8, 0.f);
 		tables();
 	}
 
@@ -332,8 +790,8 @@ struct Synth {
 		s(QS_GLIDE, 0);
 		s(QS_BEND_RANGE, 2);
 		s(QS_MPE_RANGE, 48);
-		for (int i = 0; i < 2; i++) {
-			const int b = QS_OSC + i * QS_OSC_STRIDE;
+		for (int i = 0; i < kOscs; i++) {
+			const int b = oscBase(i);
 			s(b + QS_OSC_ON, i == 0 ? 1 : 0);
 			s(b + QS_OSC_WAVE, 2);
 			s(b + QS_OSC_LEVEL, 0.8f);
@@ -343,6 +801,9 @@ struct Synth {
 			s(b + QS_OSC_SPREAD, 12);
 		}
 		s(QS_CUTOFF, 4000);
+		s(QS_F2_TYPE, 2);
+		s(QS_F2_CUTOFF, 120);
+		s(QS_F2_RESONANCE, 0.1f);
 		s(QS_RESONANCE, 0.2f);
 		s(QS_KEYTRACK, 0.5f);
 		s(QS_AMP_A, 0.003f);
@@ -356,6 +817,13 @@ struct Synth {
 		s(QS_MSEG_LENGTH, 1);
 		s(QS_LFO + QS_LFO_RATE, 2);
 		s(QS_LFO + 4 + QS_LFO_RATE, 0.5f);
+		for (int l = 2; l < kLfos; l++) s(lfoBase(l) + QS_LFO_RATE, 1);
+		s(QS_TEMPO, 120);
+		for (int k = 0; k < QS_FX_SLOTS; k++) {
+			const int b = QS_FX + k * QS_FX_STRIDE;
+			s(b + QS_FX_MIX, 0.5f);
+			for (int id = QS_FX_A; id <= QS_FX_D; id++) s(b + id, 0.5f);
+		}
 		s(QS_DELAY_TIME, 0.375f);
 		s(QS_DELAY_FEEDBACK, 0.35f);
 		s(QS_REVERB_SIZE, 0.6f);
@@ -363,6 +831,8 @@ struct Synth {
 	}
 
 	float P(int id) const { return p[id].load(std::memory_order_relaxed); }
+
+	static int oscBase(int o) { return o < 2 ? QS_OSC + o * QS_OSC_STRIDE : QS_OSC3; }
 
 	// ------------------------------------------------------------ MIDI
 
@@ -414,18 +884,20 @@ struct Synth {
 		v.random = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
 		v.msegTime = 0;
 		if (!keepPhase) {
-			for (int o = 0; o < 2; o++)
+			for (int o = 0; o < kOscs; o++)
 				for (int u = 0; u < kMaxUnison; u++) {
 					v.phase[o][u] = std::uniform_real_distribution<float>(0.f, 1.f)(rng);
 					v.fmPhase[o][u] = 0;
 					v.bright[o][u] = 0;
 				}
 			v.subPhase = 0;
-			v.f1L = v.f2L = v.f1R = v.f2R = Svf{};
+			v.filter[0].reset();
+			v.filter[1].reset();
+			for (auto& w : v.wrapped) w = false;
 			v.amp.level = 0;
 			v.mod.level = 0;
 		}
-		for (int l = 0; l < 2; l++) {
+		for (int l = 0; l < kLfos; l++) {
 			v.lfoPhase[l] = 0;
 			v.lfoPrev[l] = 0;
 		}
@@ -570,6 +1042,10 @@ struct Synth {
 			std::lock_guard<std::mutex> l(tuningLock);
 			tuning = pendingTuning;
 		}
+		if (stepsDirty.exchange(false)) {
+			std::lock_guard<std::mutex> l(stepsLock);
+			steps = pendingSteps;
+		}
 		if (msegDirty.exchange(false)) {
 			std::lock_guard<std::mutex> l(msegLock);
 			mseg.swap(pendingMseg);
@@ -584,23 +1060,40 @@ struct Synth {
 
 		const float fr = static_cast<float>(rate);
 		const bool mpe = P(QS_MPE) > 0.5f;
+		newestAge = 0;
+		for (auto& v : voices)
+			if (v.active) newestAge = std::max(newestAge, v.age);
 		// Global LFOs advance whether or not notes play.
 		for (int done = 0; done < frames; done += kControl) {
 			const int n = std::min(kControl, frames - done);
-			float glfo[2];
-			for (int l = 0; l < 2; l++) {
-				const int base = QS_LFO + l * 4;
-				glfo[l] = lfoWave(static_cast<int>(P(base + QS_LFO_SHAPE)), lfoPhase[l], lfoHold[l], lfoPrev[l], rng);
+			float glfo[kLfos];
+			for (int l = 0; l < kLfos; l++) {
+				const int base = lfoBase(l);
+				glfo[l] = lfoWave(static_cast<int>(P(base + QS_LFO_SHAPE)), lfoPhase[l], lfoHold[l], lfoPrev[l], rng, &steps[l]);
 				lfoPrev[l] = lfoPhase[l];
-				lfoPhase[l] += P(base + QS_LFO_RATE) * n / fr;
+				lfoPhase[l] += lfoRate(l) * n / fr;
 				lfoPhase[l] -= std::floor(lfoPhase[l]);
 			}
 			for (auto& v : voices)
 				if (v.active) renderVoice(v, m, glfo, mpe, outL + done, outR + done, n);
 		}
 
+		// The effects rack, then the delay and reverb.
+		for (int k = 0; k < QS_FX_SLOTS; k++) {
+			const int b = QS_FX + k * QS_FX_STRIDE;
+			auto& f = fx[k];
+			const int type = std::clamp(static_cast<int>(P(b + QS_FX_TYPE)), 0, 7);
+			if (type != f.type) {
+				f.type = type;
+				f.reset();
+			}
+			if (type == 0) continue;
+			auto c01 = [&](int id) { return std::clamp(P(b + id), 0.f, 1.f); };
+			f.process(outL, outR, frames, c01(QS_FX_MIX), c01(QS_FX_A), c01(QS_FX_B), c01(QS_FX_C), c01(QS_FX_D), fr);
+		}
+
 		// Delay, then reverb.
-		const float dMix = P(QS_DELAY_MIX), rMix = P(QS_REVERB_MIX);
+		const float dMix = std::clamp(P(QS_DELAY_MIX) + fxDelayMod, 0.f, 1.f), rMix = std::clamp(P(QS_REVERB_MIX) + fxReverbMod, 0.f, 1.f);
 		const float vol = std::clamp(P(QS_VOLUME), 0.f, 1.5f);
 		const int dLen = std::clamp(static_cast<int>(P(QS_DELAY_TIME) * rate), 1, static_cast<int>(delayL.size()) - 1);
 		const float fb = std::clamp(P(QS_DELAY_FEEDBACK), 0.f, 0.92f);
@@ -646,15 +1139,15 @@ struct Synth {
 		return mseg.back().y;
 	}
 
-	void renderVoice(Voice& v, const std::array<Mod, QS_MOD_SLOTS>& m, const float glfo[2], bool mpe, float* outL, float* outR, int n)
+	void renderVoice(Voice& v, const std::array<Mod, QS_MOD_SLOTS>& m, const float glfo[kLfos], bool mpe, float* outL, float* outR, int n)
 	{
 		const float fr = static_cast<float>(rate);
 		// Per-note LFOs.
-		float lfo[2];
-		for (int l = 0; l < 2; l++) {
-			const int base = QS_LFO + l * 4;
+		float lfo[kLfos];
+		for (int l = 0; l < kLfos; l++) {
+			const int base = lfoBase(l);
 			if (P(base + QS_LFO_RETRIG) > 0.5f) {
-				lfo[l] = lfoWave(static_cast<int>(P(base + QS_LFO_SHAPE)), v.lfoPhase[l], v.lfoHold[l], v.lfoPrev[l], rng);
+				lfo[l] = lfoWave(static_cast<int>(P(base + QS_LFO_SHAPE)), v.lfoPhase[l], v.lfoHold[l], v.lfoPrev[l], rng, &steps[l]);
 			} else {
 				lfo[l] = glfo[l];
 			}
@@ -671,16 +1164,23 @@ struct Synth {
 		src[QS_SRC_SLIDE] = chSlide[v.channel & 15];
 		src[QS_SRC_RANDOM] = v.random;
 		src[QS_SRC_MSEG] = msegAt(v.msegTime);
+		for (int l = 2; l < kLfos; l++) src[QS_SRC_LFO3 + l - 2] = lfo[l];
+		for (int k = 0; k < 8; k++) src[QS_SRC_MACRO1 + k] = P(QS_MACRO + k);
 		v.msegTime += n / fr;
 		float dst[QS_DST_COUNT] = {};
 		for (const auto& mod : m)
 			if (mod.src > 0 && mod.src < QS_SRC_COUNT && mod.dst > 0 && mod.dst < QS_DST_COUNT) dst[mod.dst] += src[mod.src] * mod.amount;
 
 		// LFO rates (modulated) for the per-note LFOs.
-		for (int l = 0; l < 2; l++) {
-			const int base = QS_LFO + l * 4;
+		if (v.age == newestAge) {
+			fxDelayMod = dst[QS_DST_DELAY_MIX];
+			fxReverbMod = dst[QS_DST_REVERB_MIX];
+		}
+		const int rateDst[kLfos] = {QS_DST_LFO1_RATE, QS_DST_LFO2_RATE, QS_DST_LFO3_RATE, QS_DST_LFO4_RATE, QS_DST_LFO5_RATE, QS_DST_LFO6_RATE};
+		for (int l = 0; l < kLfos; l++) {
+			const int base = lfoBase(l);
 			if (P(base + QS_LFO_RETRIG) > 0.5f) {
-				const float rate = P(base + QS_LFO_RATE) * std::pow(2.f, dst[l == 0 ? QS_DST_LFO1_RATE : QS_DST_LFO2_RATE] * 4);
+				const float rate = lfoRate(l) * std::pow(2.f, dst[rateDst[l]] * 4);
 				v.lfoPrev[l] = v.lfoPhase[l];
 				v.lfoPhase[l] += rate * n / fr;
 				v.lfoPhase[l] -= std::floor(v.lfoPhase[l]);
@@ -710,30 +1210,36 @@ struct Synth {
 		struct OscNow {
 			bool on;
 			int wave, unison;
-			float inc[kMaxUnison], pan[kMaxUnison], gain, shape, ratio, brightC;
+			float inc[kMaxUnison], panL[kMaxUnison], panR[kMaxUnison], gain, shape, ratio, brightC, syncRatio;
 			const float* table0;
 			const float* table1;
 			float morph;
-		} osc[2];
-		for (int o = 0; o < 2; o++) {
-			const int b = QS_OSC + o * QS_OSC_STRIDE;
+		} osc[kOscs];
+		const int dPitch[kOscs] = {QS_DST_OSC1_PITCH, QS_DST_OSC2_PITCH, QS_DST_OSC3_PITCH};
+		const int dLevel[kOscs] = {QS_DST_OSC1_LEVEL, QS_DST_OSC2_LEVEL, QS_DST_OSC3_LEVEL};
+		const int dShape[kOscs] = {QS_DST_OSC1_SHAPE, QS_DST_OSC2_SHAPE, QS_DST_OSC3_SHAPE};
+		for (int o = 0; o < kOscs; o++) {
+			const int b = oscBase(o);
 			auto& s = osc[o];
 			s.on = P(b + QS_OSC_ON) > 0.5f;
 			if (!s.on) continue;
-			s.wave = std::clamp(static_cast<int>(P(b + QS_OSC_WAVE)), 0, 5);
+			s.wave = std::clamp(static_cast<int>(P(b + QS_OSC_WAVE)), 0, 8);
 			s.unison = std::clamp(static_cast<int>(P(b + QS_OSC_UNISON)), 1, kMaxUnison);
-			const float semis = P(b + QS_OSC_OCT) * 12 + P(b + QS_OSC_SEMI) + P(b + QS_OSC_FINE) / 100 + dst[o == 0 ? QS_DST_OSC1_PITCH : QS_DST_OSC2_PITCH] * 24;
+			const float semis = P(b + QS_OSC_OCT) * 12 + P(b + QS_OSC_SEMI) + P(b + QS_OSC_FINE) / 100 + dst[dPitch[o]] * 24;
 			const float hz = baseHz * std::pow(2.f, semis / 12.f);
 			const float spread = P(b + QS_OSC_SPREAD);
 			for (int u = 0; u < s.unison; u++) {
 				const float cents = s.unison == 1 ? 0 : spread * (2.f * u / (s.unison - 1) - 1);
 				s.inc[u] = std::min(0.45f, hz * std::pow(2.f, cents / 1200.f) / fr);
-				s.pan[u] = s.unison == 1 ? 0 : (2.f * u / (s.unison - 1) - 1) * 0.8f;
+				const float pn = s.unison == 1 ? 0 : (2.f * u / (s.unison - 1) - 1) * 0.8f;
+				s.panL[u] = std::sqrt(0.5f * (1 - pn));
+				s.panR[u] = std::sqrt(0.5f * (1 + pn));
 			}
-			s.gain = std::clamp(P(b + QS_OSC_LEVEL) + dst[o == 0 ? QS_DST_OSC1_LEVEL : QS_DST_OSC2_LEVEL], 0.f, 1.f) / std::sqrt(static_cast<float>(s.unison));
-			s.shape = std::clamp(P(b + QS_OSC_SHAPE) + dst[o == 0 ? QS_DST_OSC1_SHAPE : QS_DST_OSC2_SHAPE], 0.f, 1.f);
+			s.gain = std::clamp(P(b + QS_OSC_LEVEL) + dst[dLevel[o]], 0.f, 1.f) / std::sqrt(static_cast<float>(s.unison));
+			s.shape = std::clamp(P(b + QS_OSC_SHAPE) + dst[dShape[o]], 0.f, 1.f);
 			s.ratio = P(b + QS_OSC_RATIO);
-			const float cut = 300.f * std::pow(2.f, s.shape * 6.5f);
+			s.syncRatio = 1.f + s.shape * 7.f;
+			const float cut = s.wave == 6 ? 9000.f : 300.f * std::pow(2.f, s.shape * 6.5f);
 			s.brightC = 1.f - std::exp(-2 * kPi * std::min(cut, fr * 0.45f) / fr);
 			if (s.wave == 4) {
 				const int level = std::clamp(static_cast<int>(std::log2(std::max(1.f, hz * std::pow(2.f, spread / 1200.f) * 1.25f / 20.f))), 0, kLevels - 1);
@@ -747,25 +1253,37 @@ struct Synth {
 		const float sub = P(QS_SUB), noise = std::clamp(P(QS_NOISE) + dst[QS_DST_NOISE], 0.f, 1.f);
 		const float subInc = baseHz * 0.5f / fr;
 
-		// Filter.
-		const bool filterOn = P(QS_FILTER_ON) > 0.5f;
-		const int ftype = static_cast<int>(P(QS_FILTER_TYPE));
-		float a1 = 0, a2 = 0, a3 = 0, k = 2;
-		float b1 = 0, b2 = 0, b3 = 0;  // the 24 dB filter's second stage: no resonance of its own
-		constexpr float k2 = 1.41421356f;
-		if (filterOn) {
-			const float octs = (v.pitch - 60) / 12.f * P(QS_KEYTRACK) + v.mod.level * P(QS_FILTER_ENV) + dst[QS_DST_CUTOFF] * 5;
-			const float cutoff = std::clamp(P(QS_CUTOFF) * std::pow(2.f, octs), 16.f, fr * 0.45f);
-			const float res = std::clamp(P(QS_RESONANCE) + dst[QS_DST_RESONANCE], 0.f, 1.f);
-			const float g = std::tan(kPi * cutoff / fr);
-			k = 2.f - 1.96f * res;
-			a1 = 1.f / (1.f + g * (g + k));
-			a2 = g * a1;
-			a3 = g * a2;
-			b1 = 1.f / (1.f + g * (g + k2));
-			b2 = g * b1;
-			b3 = g * b2;
+		// Between the oscillators.
+		const int fmRoute = std::clamp(static_cast<int>(P(QS_FM_ROUTE)), 0, 3);
+		const float fmDepth = std::clamp(P(QS_FM_DEPTH) + dst[QS_DST_FM_DEPTH], 0.f, 1.f) * 2.5f;
+		const float ring12 = std::clamp(P(QS_RING12) + dst[QS_DST_RING], 0.f, 1.f);
+		const float ring23 = std::clamp(P(QS_RING23) + dst[QS_DST_RING], 0.f, 1.f);
+		const bool sync[kOscs] = {false, P(QS_SYNC2) > 0.5f, P(QS_SYNC3) > 0.5f};
+
+		// Filters and the waveshaper.
+		FilterCoefs fc[2];
+		{
+			const float env = v.mod.level;
+			const float key = (v.pitch - 60) / 12.f;
+			fc[0].on = P(QS_FILTER_ON) > 0.5f;
+			if (fc[0].on) {
+				const float octs = key * P(QS_KEYTRACK) + env * P(QS_FILTER_ENV) + dst[QS_DST_CUTOFF] * 5;
+				fc[0].set(static_cast<int>(P(QS_FILTER_TYPE)), P(QS_CUTOFF) * std::pow(2.f, octs), P(QS_RESONANCE) + dst[QS_DST_RESONANCE], fr,
+					static_cast<int>(v.filter[0].comb[0].size()));
+			}
+			fc[1].on = P(QS_F2_ON) > 0.5f;
+			if (fc[1].on) {
+				const float octs = key * P(QS_F2_KEYTRACK) + env * P(QS_F2_ENV) + dst[QS_DST_CUTOFF2] * 5;
+				fc[1].set(static_cast<int>(P(QS_F2_TYPE)), P(QS_F2_CUTOFF) * std::pow(2.f, octs), P(QS_F2_RESONANCE) + dst[QS_DST_RESONANCE2], fr,
+					static_cast<int>(v.filter[1].comb[0].size()));
+			}
 		}
+		const int route = std::clamp(static_cast<int>(P(QS_FILTER_ROUTE)), 0, 2);
+		const int shaperType = std::clamp(static_cast<int>(P(QS_SHAPER_TYPE)), 0, 5);
+		const float shaperDrive = std::clamp(P(QS_SHAPER_DRIVE) + dst[QS_DST_SHAPER_DRIVE], 0.f, 1.f);
+		// The shaper's output, brought back down so turning it on doesn't jump in volume.
+		const float shaperTrim = shaperType == 0 ? 1.f : 1.f / (1.f + shaperDrive * 1.5f);
+
 		const float drive = P(QS_DRIVE);
 		const float aA = P(QS_AMP_A), aD = P(QS_AMP_D), aS = P(QS_AMP_S), aR = P(QS_AMP_R);
 		const float mA = P(QS_MOD_A), mD = P(QS_MOD_D), mS = P(QS_MOD_S), mR = P(QS_MOD_R);
@@ -776,18 +1294,35 @@ struct Synth {
 
 		for (int i = 0; i < n; i++) {
 			float l = 0, r = 0;
-			for (int o = 0; o < 2; o++) {
+			// Each oscillator's sound before its level (the unison voices averaged): what it
+			// sends to FM and ring modulation. Osc 3 first, then 2, then 1, so FM flows down.
+			float mono[kOscs] = {};
+			bool wrapNow[kMaxUnison] = {};
+			for (int o = kOscs - 1; o >= 0; o--) {
 				auto& s = osc[o];
 				if (!s.on) continue;
+				float fm = 0;
+				if (fmRoute == 1 && o == 0) fm = mono[1];
+				else if (fmRoute == 2 && o < 2) fm = mono[o + 1];
+				else if (fmRoute == 3 && o == 0) fm = (mono[1] + mono[2]) * 0.5f;
+				fm *= fmDepth;
+				float sum = 0;
 				for (int u = 0; u < s.unison; u++) {
 					float& ph = v.phase[o][u];
 					const float dt = s.inc[u];
+					if (sync[o] && osc[0].on && v.wrapped[u % osc[0].unison]) ph = 0;
+					// Phase modulation from the oscillators above.
+					float at = ph;
+					if (fm != 0) {
+						at += fm;
+						at -= std::floor(at);
+					}
 					float x;
 					switch (s.wave) {
-					case 0: x = std::sin(2 * kPi * ph); break;
-					case 1: x = 1.f - 4.f * std::fabs(ph - 0.5f); break;
+					case 0: x = std::sin(2 * kPi * at); break;
+					case 1: x = 1.f - 4.f * std::fabs(at - 0.5f); break;
 					case 2: {
-						x = 2 * ph - 1 - polyBlep(ph, dt);
+						x = 2 * at - 1 - polyBlep(at, dt);
 						// Brightness: a gentle low-pass on the saw.
 						float& b = v.bright[o][u];
 						b += (x - b) * s.brightC;
@@ -796,28 +1331,72 @@ struct Synth {
 					}
 					case 3: {
 						const float w = 0.05f + s.shape * 0.45f;
-						x = (ph < w ? 1.f : -1.f) + polyBlep(ph, dt);
-						float t2 = ph - w;
+						x = (at < w ? 1.f : -1.f) + polyBlep(at, dt);
+						float t2 = at - w;
 						if (t2 < 0) t2 += 1;
 						x -= polyBlep(t2, dt);
 						break;
 					}
-					case 4: x = readTable(s.table0, ph) * (1 - s.morph) + readTable(s.table1, ph) * s.morph; break;
-					default: {
+					case 4: x = readTable(s.table0, at) * (1 - s.morph) + readTable(s.table1, at) * s.morph; break;
+					case 5: {
 						float& mp = v.fmPhase[o][u];
 						const float index = s.shape * 8 * std::min(1.f, 2500.f / (dt * fr * s.ratio));
-						x = std::sin(2 * kPi * ph + index * std::sin(2 * kPi * mp));
+						x = std::sin(2 * kPi * at + index * std::sin(2 * kPi * mp));
 						mp += dt * s.ratio;
 						mp -= std::floor(mp);
 						break;
 					}
+					case 6: {
+						// A saw at syncRatio times the pitch, restarted at every cycle of the note.
+						const float sp = at * s.syncRatio;
+						const float f = sp - std::floor(sp);
+						x = 2 * f - 1 - polyBlep(f, std::min(0.5f, dt * s.syncRatio));
+						float& b = v.bright[o][u];
+						b += (x - b) * s.brightC;
+						x = b;
+						break;
+					}
+					case 7: {
+						// A new random level every half cycle; smoothness keeps part of the last one.
+						float& hold = v.bright[o][u];
+						const float half = ph < 0.5f ? 0.f : 1.f;
+						if (half != v.fmPhase[o][u]) {
+							v.fmPhase[o][u] = half;
+							const float rnd = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+							hold = hold * s.shape * 0.95f + rnd * (1 - s.shape * 0.95f);
+						}
+						x = hold;
+						break;
+					}
+					default: {
+						// Alias: a saw cut into a few steps (fewer as the shape rises), harsh on purpose.
+						const float steps = 2.f + (1.f - s.shape) * 30.f;
+						x = std::floor(at * steps) / (steps - 1) * 2 - 1;
+						break;
+					}
 					}
 					ph += dt;
-					if (ph >= 1) ph -= 1;
+					if (ph >= 1) {
+						ph -= 1;
+						if (o == 0) wrapNow[u] = true;
+					}
+					sum += x;
 					const float g = s.gain * x;
-					l += g * std::sqrt(0.5f * (1 - s.pan[u]));
-					r += g * std::sqrt(0.5f * (1 + s.pan[u]));
+					l += g * s.panL[u];
+					r += g * s.panR[u];
 				}
+				mono[o] = sum / s.unison;
+			}
+			for (int u = 0; u < kMaxUnison; u++) v.wrapped[u] = wrapNow[u];
+			if (ring12 > 0 && osc[0].on && osc[1].on) {
+				const float x = mono[0] * mono[1] * ring12 * 0.8f;
+				l += x;
+				r += x;
+			}
+			if (ring23 > 0 && osc[1].on && osc[2].on) {
+				const float x = mono[1] * mono[2] * ring23 * 0.8f;
+				l += x;
+				r += x;
 			}
 			if (sub > 0) {
 				float& sp = v.subPhase;
@@ -838,24 +1417,27 @@ struct Synth {
 				l = std::tanh(l * d) / std::tanh(d) * 1.2f;
 				r = std::tanh(r * d) / std::tanh(d) * 1.2f;
 			}
-			if (filterOn) {
-				float lp, bp, hp;
-				auto run = [&](Svf& s1, Svf& s2, float x) {
-					s1.tick(x, a1, a2, a3, lp, bp, hp, k);
-					switch (ftype) {
-					case 1: {
-						float lp2, bp2, hp2;
-						s2.tick(lp, b1, b2, b3, lp2, bp2, hp2, k2);
-						return lp2;
-					}
-					case 2: return hp;
-					case 3: return bp;
-					case 4: return x - k * bp;
-					default: return lp;
-					}
-				};
-				l = run(v.f1L, v.f2L, l);
-				r = run(v.f1R, v.f2R, r);
+			// Filters: serial (F1 > shaper > F2), parallel (F1 + F2 > shaper) or stereo (F1 left,
+			// F2 right > shaper). A filter that is off passes the sound through.
+			auto f = [&](int which, int c, float x) { return fc[which].on ? fc[which].tick(v.filter[which], c, x) : x; };
+			auto sh = [&](float x) { return shaperType ? shape(shaperType, x, shaperDrive) * shaperTrim : x; };
+			switch (route) {
+			case 1:
+				if (fc[0].on && fc[1].on) {
+					l = sh(f(0, 0, l) + f(1, 0, l));
+					r = sh(f(0, 1, r) + f(1, 1, r));
+				} else {
+					l = sh(f(0, 0, f(1, 0, l)));
+					r = sh(f(0, 1, f(1, 1, r)));
+				}
+				break;
+			case 2:
+				l = sh(f(0, 0, l));
+				r = sh(f(1, 1, r));
+				break;
+			default:
+				l = f(1, 0, sh(f(0, 0, l)));
+				r = f(1, 1, sh(f(0, 1, r)));
 			}
 			const float env = v.amp.next(aA, aD, aS, aR, fr);
 			v.mod.next(mA, mD, mS, mR, fr);
@@ -987,6 +1569,18 @@ void qs_synth_mseg(int id, const float* xy, int count)
 	std::lock_guard<std::mutex> m(s->msegLock);
 	s->pendingMseg = std::move(pts);
 	s->msegDirty.store(true);
+}
+
+void qs_synth_lfo_steps(int id, int lfo, const float* steps, int count)
+{
+	std::lock_guard<std::mutex> l(g_lock);
+	auto* s = find(id);
+	if (!s || !steps || lfo < 0 || lfo >= kLfos || count < 1) return;
+	std::lock_guard<std::mutex> m(s->stepsLock);
+	auto& st = s->pendingSteps[lfo];
+	st.count = std::min(count, QS_LFO_STEPS);
+	for (int i = 0; i < st.count; i++) st.v[i] = std::isfinite(steps[i]) ? std::clamp(steps[i], -1.f, 1.f) : 0.f;
+	s->stepsDirty.store(true);
 }
 
 void qs_synth_tuning(int id, const float* hz)

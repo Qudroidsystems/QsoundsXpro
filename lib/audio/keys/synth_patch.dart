@@ -9,7 +9,11 @@ enum SynthWave {
   saw('Saw'),
   square('Pulse'),
   wavetable('Wavetable'),
-  fm('FM');
+  fm('FM'),
+  // Live engine only (played by the nearest wave above when rendered into notes):
+  syncSaw('Sync saw'),
+  shNoise('S&H noise'),
+  alias('Alias');
 
   const SynthWave(this.label);
 
@@ -21,7 +25,21 @@ enum SynthWave {
         wavetable => 'Position',
         fm => 'FM amount',
         saw => 'Brightness',
+        syncSaw => 'Sync',
+        shNoise => 'Smooth',
+        alias => 'Steps',
         _ => null,
+      };
+
+  /// Only the live engine (native/qssynth) plays this wave.
+  bool get liveOnly => index >= syncSaw.index;
+
+  /// The wave used when the patch is rendered into notes instead of played live.
+  SynthWave get offline => switch (this) {
+        syncSaw => saw,
+        shNoise => saw,
+        alias => square,
+        _ => this,
       };
 }
 
@@ -118,7 +136,7 @@ class SynthPatch {
     KeysFx? fx,
     this.liveOn = false,
     LiveSettings? live,
-  })  : oscs = oscs ?? [SynthOsc(), SynthOsc(on: false, semi: 7, level: 0.5)],
+  })  : oscs = [...(oscs ?? [SynthOsc(), SynthOsc(on: false, semi: 7, level: 0.5)]).take(3), for (var k = oscs?.length ?? 2; k < 3; k++) SynthOsc(on: false, octave: -1, level: 0.5)],
         fx = fx ?? KeysFx(),
         live = live ?? LiveSettings();
 
@@ -126,7 +144,7 @@ class SynthPatch {
   String name;
   String category;
 
-  /// Always two.
+  /// Always three (the third came with the Surge-style features; older patches have it off).
   final List<SynthOsc> oscs;
 
   /// A sine an octave below the note, and white noise; 0…1.
@@ -185,14 +203,14 @@ class SynthPatch {
   factory SynthPatch.fromJson(Map j, {bool factory = false}) {
     double n(String k, double def, double lo, double hi) => ((j[k] as num?)?.toDouble() ?? def).clamp(lo, hi).toDouble();
     final list = [for (final o in (j['oscs'] as List? ?? const [])) if (o is Map) SynthOsc.fromJson(o)];
-    while (list.length < 2) {
-      list.add(SynthOsc(on: false));
+    while (list.length < 3) {
+      list.add(list.length == 2 ? SynthOsc(on: false, octave: -1, level: 0.5) : SynthOsc(on: false));
     }
     return SynthPatch(
       id: '${j['id']}',
       name: '${j['name'] ?? 'Synth'}',
       category: '${j['category'] ?? 'Mine'}',
-      oscs: list.take(2).toList(),
+      oscs: list.take(3).toList(),
       subLevel: n('sub', 0, 0, 1),
       noiseLevel: n('noise', 0, 0, 1),
       attack: n('attack', 0.003, 0.001, 4),
@@ -299,8 +317,26 @@ class LiveSettings {
     List<MsegPoint>? mseg,
     this.msegLength = 1,
     this.msegLoop = false,
-  })  : mseg = mseg ?? MsegPoint.shapes['Rise and fall']!(),
-        lfos = lfos ?? [LiveLfo(), LiveLfo(rate: 0.5)],
+    this.fmRoute = 0,
+    this.fmDepth = 0.3,
+    this.ring12 = 0,
+    this.ring23 = 0,
+    this.sync2 = false,
+    this.sync3 = false,
+    this.f2On = false,
+    this.f2Type = 2,
+    this.f2Cutoff = 120,
+    this.f2Resonance = 0.1,
+    this.f2KeyTrack = 0,
+    this.f2Env = 0,
+    this.filterRoute = 0,
+    this.shaperType = 0,
+    this.shaperDrive = 0.3,
+    this.tempo = 120,
+    List<LiveFx>? rack,
+  })  : rack = [...(rack ?? const <LiveFx>[]).take(4), for (var k = rack?.length ?? 0; k < 4; k++) LiveFx()],
+        mseg = mseg ?? MsegPoint.shapes['Rise and fall']!(),
+        lfos = [...(lfos ?? [LiveLfo(), LiveLfo(rate: 0.5)]).take(6), for (var k = lfos?.length ?? 2; k < 6; k++) LiveLfo(rate: 1)],
         mods = mods ?? List.generate(8, (_) => LiveMod());
 
   /// 0 low-pass 12 dB, 1 low-pass 24 dB, 2 high-pass, 3 band-pass, 4 notch.
@@ -337,7 +373,31 @@ class LiveSettings {
   double msegLength;
   bool msegLoop;
 
-  static const filterTypes = ['LP 12', 'LP 24', 'HP', 'BP', 'Notch'];
+  /// FM between the oscillators: [fmRoutes] (0 off), at [fmDepth] 0…1. A modulator still sounds
+  /// at its own level. Ring modulation levels (osc 1 × 2, osc 2 × 3) and hard sync of osc 2 and
+  /// osc 3 to osc 1.
+  int fmRoute;
+  double fmDepth, ring12, ring23;
+  bool sync2, sync3;
+
+  /// Filter 2 (the same types as filter 1), how the filters are joined ([filterRoutes]), and the
+  /// waveshaper ([shaperTypes], 0 off) with its drive 0…1.
+  bool f2On;
+  int f2Type;
+  double f2Cutoff, f2Resonance, f2KeyTrack, f2Env;
+  int filterRoute, shaperType;
+  double shaperDrive;
+
+  /// Beats per minute for LFOs synced to the tempo.
+  double tempo;
+
+  /// The effects rack: four slots played in order, before the delay and reverb.
+  final List<LiveFx> rack;
+
+  static const filterTypes = ['LP 12', 'LP 24', 'HP', 'BP', 'Notch', 'Ladder', 'HP 24', 'Comb +', 'Comb −', 'Vowel'];
+  static const fmRoutes = ['Off', '2 › 1', '3 › 2 › 1', '2 + 3 › 1'];
+  static const filterRoutes = ['Serial', 'Parallel', 'Stereo'];
+  static const shaperTypes = ['Off', 'Soft', 'Hard clip', 'Asymmetric', 'Sine fold', 'Digital'];
 
   Map<String, dynamic> toJson() => {
         'filterOn': filterOn,
@@ -368,6 +428,23 @@ class LiveSettings {
         'mseg': [for (final m in mseg) [m.x, m.y]],
         'msegLength': msegLength,
         'msegLoop': msegLoop,
+        'fmRoute': fmRoute,
+        'fmDepth': fmDepth,
+        'ring12': ring12,
+        'ring23': ring23,
+        'sync2': sync2,
+        'sync3': sync3,
+        'f2On': f2On,
+        'f2Type': f2Type,
+        'f2Cutoff': f2Cutoff,
+        'f2Resonance': f2Resonance,
+        'f2KeyTrack': f2KeyTrack,
+        'f2Env': f2Env,
+        'filterRoute': filterRoute,
+        'shaperType': shaperType,
+        'shaperDrive': shaperDrive,
+        'tempo': tempo,
+        if (rack.any((f) => f.type != 0)) 'rack': [for (final f in rack) f.toJson()],
         if (tuning != null) 'tuningName': tuningName,
         if (tuning != null) 'tuning': tuning,
       };
@@ -386,7 +463,7 @@ class LiveSettings {
     final tuning = t is List && t.length == 128 ? [for (final x in t) (x as num).toDouble()] : null;
     return LiveSettings(
       filterOn: j['filterOn'] != false,
-      filterType: i('filterType', 0, 0, 4),
+      filterType: i('filterType', 0, 0, filterTypes.length - 1),
       cutoff: n('cutoff', d.cutoff, 16, 20000),
       resonance: n('resonance', d.resonance, 0, 1),
       keyTrack: n('keyTrack', d.keyTrack, 0, 1),
@@ -396,7 +473,7 @@ class LiveSettings {
       modD: n('modD', d.modD, 0.01, 8),
       modS: n('modS', 0, 0, 1),
       modR: n('modR', d.modR, 0.01, 8),
-      lfos: [...lfos.take(2), for (var k = lfos.length; k < 2; k++) LiveLfo()],
+      lfos: [...lfos.take(6), for (var k = lfos.length; k < 6; k++) k < 2 ? LiveLfo() : LiveLfo(rate: 1)],
       mods: [...mods.take(8), for (var k = mods.length; k < 8; k++) LiveMod()],
       poly: i('poly', 16, 1, 32),
       mono: j['mono'] == true,
@@ -415,6 +492,23 @@ class LiveSettings {
       mseg: mseg.length >= 2 ? mseg.take(32).toList() : null,
       msegLength: n('msegLength', 1, 0.02, 30),
       msegLoop: j['msegLoop'] == true,
+      fmRoute: i('fmRoute', 0, 0, fmRoutes.length - 1),
+      fmDepth: n('fmDepth', d.fmDepth, 0, 1),
+      ring12: n('ring12', 0, 0, 1),
+      ring23: n('ring23', 0, 0, 1),
+      sync2: j['sync2'] == true,
+      sync3: j['sync3'] == true,
+      f2On: j['f2On'] == true,
+      f2Type: i('f2Type', d.f2Type, 0, filterTypes.length - 1),
+      f2Cutoff: n('f2Cutoff', d.f2Cutoff, 16, 20000),
+      f2Resonance: n('f2Resonance', d.f2Resonance, 0, 1),
+      f2KeyTrack: n('f2KeyTrack', 0, 0, 1),
+      f2Env: n('f2Env', 0, -6, 6),
+      filterRoute: i('filterRoute', 0, 0, filterRoutes.length - 1),
+      shaperType: i('shaperType', 0, 0, shaperTypes.length - 1),
+      shaperDrive: n('shaperDrive', d.shaperDrive, 0, 1),
+      tempo: n('tempo', 120, 20, 400),
+      rack: [for (final f in (j['rack'] as List? ?? const [])) if (f is Map) LiveFx.fromJson(f)],
     );
   }
 }
@@ -440,27 +534,87 @@ class MsegPoint {
 
 /// A low-frequency oscillator of the live engine.
 class LiveLfo {
-  LiveLfo({this.shape = 0, this.rate = 2, this.retrigger = false});
+  LiveLfo({this.shape = 0, this.rate = 2, this.retrigger = false, this.sync = 0, List<double>? steps})
+      : steps = steps ?? [1, -1, 0.5, -0.5, 1, -1, 0.5, -0.5];
 
-  /// 0 sine, 1 triangle, 2 saw, 3 square, 4 random.
+  /// 0 sine, 1 triangle, 2 saw, 3 square, 4 random, 5 steps.
   int shape;
   double rate;
+
+  /// 0: free, at [rate]. Otherwise one cycle every [sync] beats of the synth's tempo.
+  double sync;
+
+  /// The step sequencer's steps (1…16), each −1…1.
+  List<double> steps;
+
+  static const syncs = <double>[0, 1 / 8, 1 / 4, 1 / 2, 1, 2, 4, 8, 16];
+  static const syncNames = ['Free', '1/32', '1/16', '1/8', '1/4', '1/2', '1 bar', '2 bars', '4 bars'];
 
   /// Each note starts it from the beginning (otherwise all notes share one).
   bool retrigger;
 
-  static const shapes = ['Sine', 'Triangle', 'Saw', 'Square', 'Random'];
+  static const shapes = ['Sine', 'Triangle', 'Saw', 'Square', 'Random', 'Steps'];
 
-  Map<String, dynamic> toJson() => {'shape': shape, 'rate': rate, 'retrigger': retrigger};
+  Map<String, dynamic> toJson() => {'shape': shape, 'rate': rate, 'retrigger': retrigger, 'sync': sync, 'steps': steps};
 
-  factory LiveLfo.fromJson(Map j) => LiveLfo(
-        shape: ((j['shape'] as num?)?.toInt() ?? 0).clamp(0, 4),
-        rate: ((j['rate'] as num?)?.toDouble() ?? 2).clamp(0.01, 30).toDouble(),
-        retrigger: j['retrigger'] == true,
-      );
+  factory LiveLfo.fromJson(Map j) {
+    final st = [for (final x in (j['steps'] as List? ?? const [])) if (x is num) x.toDouble().clamp(-1.0, 1.0)];
+    return LiveLfo(
+      shape: ((j['shape'] as num?)?.toInt() ?? 0).clamp(0, shapes.length - 1),
+      rate: ((j['rate'] as num?)?.toDouble() ?? 2).clamp(0.01, 30).toDouble(),
+      retrigger: j['retrigger'] == true,
+      sync: ((j['sync'] as num?)?.toDouble() ?? 0).clamp(0, 16).toDouble(),
+      steps: st.isEmpty ? null : st.take(16).toList(),
+    );
+  }
 }
 
 /// One slot of the modulation matrix: [source] moves [destination] by [amount] (−1…1).
+/// One slot of the live synth's effects rack (native/qssynth: QS_FX).
+class LiveFx {
+  LiveFx({this.type = 0, this.mix = 0.5, this.a = 0.5, this.b = 0.5, this.c = 0.5, this.d = 0.5});
+
+  /// 0 off, then [types].
+  int type;
+  double mix, a, b, c, d;
+
+  static const types = ['Off', 'Phaser', 'Flanger', 'Chorus', 'Rotary', 'Distortion', 'EQ', 'Freq shifter'];
+
+  /// What knobs A–D do for each type.
+  static const knobs = <List<String>>[
+    [],
+    ['Rate', 'Depth', 'Feedback', 'Stages'],
+    ['Rate', 'Depth', 'Feedback', 'Delay'],
+    ['Rate', 'Depth', 'Width', 'Delay'],
+    ['Speed', 'Drive', 'Horn/drum', 'Width'],
+    ['Drive', 'Tone', 'Type', 'Output'],
+    ['Low', 'Mid', 'Mid freq', 'High'],
+    ['Shift', 'Feedback', 'Stereo', ''],
+  ];
+
+  List<double> get values => [a, b, c, d];
+
+  void setKnob(int k, double v) {
+    switch (k) {
+      case 0:
+        a = v;
+      case 1:
+        b = v;
+      case 2:
+        c = v;
+      default:
+        d = v;
+    }
+  }
+
+  Map<String, dynamic> toJson() => {'type': type, 'mix': mix, 'a': a, 'b': b, 'c': c, 'd': d};
+
+  factory LiveFx.fromJson(Map j) {
+    double n(String k) => ((j[k] as num?)?.toDouble() ?? 0.5).clamp(0.0, 1.0).toDouble();
+    return LiveFx(type: ((j['type'] as num?)?.toInt() ?? 0).clamp(0, types.length - 1), mix: n('mix'), a: n('a'), b: n('b'), c: n('c'), d: n('d'));
+  }
+}
+
 class LiveMod {
   LiveMod({this.source = 0, this.destination = 0, this.amount = 0.5});
 
@@ -470,8 +624,11 @@ class LiveMod {
 
   bool get used => source != 0 && destination != 0;
 
-  static const sources = ['—', 'LFO 1', 'LFO 2', 'Mod env', 'Velocity', 'Key', 'Mod wheel', 'Pressure', 'Slide', 'Random', 'Drawn env'];
-  static const destinations = ['—', 'Pitch', 'Osc 1 pitch', 'Osc 2 pitch', 'Osc 1 shape', 'Osc 2 shape', 'Osc 1 level', 'Osc 2 level', 'Cutoff', 'Resonance', 'Volume', 'Pan', 'LFO 1 rate', 'LFO 2 rate', 'Noise'];
+  static const sources = ['—', 'LFO 1', 'LFO 2', 'Mod env', 'Velocity', 'Key', 'Mod wheel', 'Pressure', 'Slide', 'Random', 'Drawn env',
+    'LFO 3', 'LFO 4', 'LFO 5', 'LFO 6', 'Macro 1', 'Macro 2', 'Macro 3', 'Macro 4', 'Macro 5', 'Macro 6', 'Macro 7', 'Macro 8'];
+  static const destinations = ['—', 'Pitch', 'Osc 1 pitch', 'Osc 2 pitch', 'Osc 1 shape', 'Osc 2 shape', 'Osc 1 level', 'Osc 2 level', 'Cutoff', 'Resonance', 'Volume', 'Pan', 'LFO 1 rate', 'LFO 2 rate', 'Noise',
+    'Osc 3 pitch', 'Osc 3 shape', 'Osc 3 level', 'Cutoff 2', 'Resonance 2', 'Shaper drive', 'FM depth', 'Ring mod',
+    'LFO 3 rate', 'LFO 4 rate', 'LFO 5 rate', 'LFO 6 rate', 'Delay mix', 'Reverb mix'];
 
   Map<String, dynamic> toJson() => {'src': source, 'dst': destination, 'amount': amount};
 

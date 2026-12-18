@@ -1,11 +1,13 @@
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:get/get.dart';
 
 import 'dart:io';
 
 import '../../audio/keys/keys_service.dart';
 import '../../audio/keys/live_synth.dart';
+import '../../audio/keys/macros.dart';
 import '../../audio/keys/tuning.dart';
 import '../../services/file_chooser.dart';
 import '../pro/panes.dart' show Segmented;
@@ -119,7 +121,7 @@ class _SynthPanelState extends State<SynthPanel> {
           final cols = max(1, (box.maxWidth / 300).floor());
           final w = (box.maxWidth - (cols - 1) * 10) / cols;
           return Wrap(spacing: 10, runSpacing: 10, children: [
-            for (var i = 0; i < 2; i++) _osc(w, i, p.oscs[i]),
+            for (var i = 0; i < 3; i++) _osc(w, i, p.oscs[i], live: p.liveOn && QsSynthLib.available),
             _card(w, 'Sub & noise', Icons.blur_linear, [
               _slider('Sub', p.subLevel, (v) => _edit((p) => p.subLevel = v), '${(p.subLevel * 100).round()}%'),
               _slider('Noise', p.noiseLevel, (v) => _edit((p) => p.noiseLevel = v), '${(p.noiseLevel * 100).round()}%'),
@@ -150,14 +152,42 @@ class _SynthPanelState extends State<SynthPanel> {
 
   List<Widget> _live(double w, LiveSettings l) => [
         _card(w, 'Filter (every note)', Icons.filter_alt_outlined, [
-          Segmented(items: LiveSettings.filterTypes, index: l.filterType, itemWidth: 50, onChanged: (i) => _edit((p) => p.live.filterType = i)),
-          const SizedBox(height: 6),
+          _labeled('Type', _dropdown(LiveSettings.filterTypes, l.filterType, (i) => _edit((p) => p.live.filterType = i))),
           _slider('Cutoff', _logPos(l.cutoff, 16, 20000), (v) => _edit((p) => p.live.cutoff = _logVal(v, 16, 20000)), _hz(l.cutoff)),
           _slider('Resonance', l.resonance, (v) => _edit((p) => p.live.resonance = v), '${(l.resonance * 100).round()}%'),
           _slider('Key track', l.keyTrack, (v) => _edit((p) => p.live.keyTrack = v), '${(l.keyTrack * 100).round()}%'),
           _slider('Env amount', (l.filterEnv + 6) / 12, (v) => _edit((p) => p.live.filterEnv = _snap(v * 12 - 6)), '${l.filterEnv >= 0 ? '+' : ''}${l.filterEnv.toStringAsFixed(1)} oct'),
           _slider('Drive', l.drive, (v) => _edit((p) => p.live.drive = v), '${(l.drive * 100).round()}%'),
         ], on: l.filterOn, toggle: (v) => _edit((p) => p.live.filterOn = v)),
+        _card(w, 'Filter 2', Icons.filter_alt_outlined, [
+          _labeled('Type', _dropdown(LiveSettings.filterTypes, l.f2Type, (i) => _edit((p) => p.live.f2Type = i))),
+          _slider('Cutoff', _logPos(l.f2Cutoff, 16, 20000), (v) => _edit((p) => p.live.f2Cutoff = _logVal(v, 16, 20000)), _hz(l.f2Cutoff)),
+          _slider('Resonance', l.f2Resonance, (v) => _edit((p) => p.live.f2Resonance = v), '${(l.f2Resonance * 100).round()}%'),
+          _slider('Key track', l.f2KeyTrack, (v) => _edit((p) => p.live.f2KeyTrack = v), '${(l.f2KeyTrack * 100).round()}%'),
+          _slider('Env amount', (l.f2Env + 6) / 12, (v) => _edit((p) => p.live.f2Env = _snap(v * 12 - 6)), '${l.f2Env >= 0 ? '+' : ''}${l.f2Env.toStringAsFixed(1)} oct'),
+        ], on: l.f2On, toggle: (v) => _edit((p) => p.live.f2On = v)),
+        _card(w, 'Routing & shaper', Icons.alt_route, [
+          Segmented(items: LiveSettings.filterRoutes, index: l.filterRoute, itemWidth: 70, onChanged: (i) => _edit((p) => p.live.filterRoute = i)),
+          const SizedBox(height: 6),
+          Text(const ['Filter 1 › shaper › filter 2', 'Filter 1 + filter 2 › shaper', 'Filter 1 left, filter 2 right › shaper'][l.filterRoute], style: Qs.small),
+          const SizedBox(height: 4),
+          _labeled('Shaper', _dropdown(LiveSettings.shaperTypes, l.shaperType, (i) => _edit((p) => p.live.shaperType = i))),
+          if (l.shaperType > 0) _slider('Drive', l.shaperDrive, (v) => _edit((p) => p.live.shaperDrive = v), '${(l.shaperDrive * 100).round()}%'),
+        ]),
+        _card(w, 'FM, sync & ring', Icons.hub_outlined, [
+          _labeled('FM', _dropdown(LiveSettings.fmRoutes, l.fmRoute, (i) => _edit((p) => p.live.fmRoute = i))),
+          if (l.fmRoute > 0) _slider('FM depth', l.fmDepth, (v) => _edit((p) => p.live.fmDepth = v), '${(l.fmDepth * 100).round()}%'),
+          _slider('Ring 1×2', l.ring12, (v) => _edit((p) => p.live.ring12 = v < 0.01 ? 0 : v), '${(l.ring12 * 100).round()}%'),
+          _slider('Ring 2×3', l.ring23, (v) => _edit((p) => p.live.ring23 = v < 0.01 ? 0 : v), '${(l.ring23 * 100).round()}%'),
+          Row(children: [
+            Text('Sync 2 › 1', style: Qs.small),
+            Transform.scale(scale: 0.7, child: Switch(value: l.sync2, activeThumbColor: Qs.purple, onChanged: (v) => _edit((p) => p.live.sync2 = v))),
+            const SizedBox(width: 8),
+            Text('Sync 3 › 1', style: Qs.small),
+            Transform.scale(scale: 0.7, child: Switch(value: l.sync3, activeThumbColor: Qs.purple, onChanged: (v) => _edit((p) => p.live.sync3 = v))),
+          ]),
+          Text('A modulator still sounds at its level: set it to 0 to hear only the carrier.', style: TextStyle(color: Qs.faint, fontSize: 11)),
+        ]),
         _card(w, 'Mod envelope', Icons.show_chart, [
           Text('Moves the filter (Env amount) and anything in the mod matrix.', style: TextStyle(color: Qs.faint, fontSize: 11)),
           _slider('Attack', _logPos(l.modA, 0.001, 8), (v) => _edit((p) => p.live.modA = _logVal(v, 0.001, 8)), _secs(l.modA)),
@@ -181,15 +211,71 @@ class _SynthPanelState extends State<SynthPanel> {
             Text(l.msegLoop ? 'Loops while the note sounds' : 'Plays once, then holds its end', style: Qs.small),
           ]),
         ]),
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < 6; i++)
           _card(w, 'LFO ${i + 1}', Icons.waves, [
-            _dropdown(LiveLfo.shapes, l.lfos[i].shape, (v) => _edit((p) => p.live.lfos[i].shape = v)),
-            _slider('Rate', _logPos(l.lfos[i].rate, 0.01, 30), (v) => _edit((p) => p.live.lfos[i].rate = _logVal(v, 0.01, 30)), '${l.lfos[i].rate.toStringAsFixed(l.lfos[i].rate < 1 ? 2 : 1)} Hz'),
+            _labeled('Shape', _dropdown(LiveLfo.shapes, l.lfos[i].shape, (v) => _edit((p) => p.live.lfos[i].shape = v))),
+            _labeled('Sync', _dropdown(LiveLfo.syncNames, max(0, LiveLfo.syncs.indexOf(l.lfos[i].sync)), (v) => _edit((p) => p.live.lfos[i].sync = LiveLfo.syncs[v]))),
+            if (l.lfos[i].sync == 0)
+              _slider('Rate', _logPos(l.lfos[i].rate, 0.01, 30), (v) => _edit((p) => p.live.lfos[i].rate = _logVal(v, 0.01, 30)), '${l.lfos[i].rate.toStringAsFixed(l.lfos[i].rate < 1 ? 2 : 1)} Hz'),
+            if (l.lfos[i].shape == 5) ...[
+              const SizedBox(height: 4),
+              _StepsEditor(steps: l.lfos[i].steps, onChanged: (st) => _edit((p) => p.live.lfos[i].steps = st)),
+              Row(children: [
+                _stepper('Steps', l.lfos[i].steps.length, 1, 16, (n) => _edit((p) {
+                      final st = p.live.lfos[i].steps;
+                      p.live.lfos[i].steps = [for (var k = 0; k < n; k++) k < st.length ? st[k] : 0.0];
+                    })),
+              ]),
+            ],
             Row(children: [
               Transform.scale(scale: 0.7, child: Switch(value: l.lfos[i].retrigger, activeThumbColor: Qs.purple, onChanged: (v) => _edit((p) => p.live.lfos[i].retrigger = v))),
               Text('Start again on each note', style: Qs.small),
             ]),
           ]),
+        _card(w, 'Effects rack', Icons.graphic_eq, [
+          for (var k = 0; k < 4; k++) ...[
+            Row(children: [
+              SizedBox(width: 66, child: Text('Slot ${k + 1}', style: Qs.small)),
+              Expanded(child: _dropdown(LiveFx.types, l.rack[k].type, (v) => _edit((p) => p.live.rack[k].type = v))),
+            ]),
+            if (l.rack[k].type > 0) ...[
+              _slider('Mix', l.rack[k].mix, (v) => _edit((p) => p.live.rack[k].mix = v), '${(l.rack[k].mix * 100).round()}%'),
+              for (var n = 0; n < 4; n++)
+                if (LiveFx.knobs[l.rack[k].type][n].isNotEmpty)
+                  _slider(LiveFx.knobs[l.rack[k].type][n], l.rack[k].values[n], (v) => _edit((p) => p.live.rack[k].setKnob(n, v)), '${(l.rack[k].values[n] * 100).round()}%'),
+            ],
+            if (k < 3) Divider(height: 10, color: Qs.line),
+          ],
+          Text('Played in order, before the delay and reverb.', style: TextStyle(color: Qs.faint, fontSize: 11)),
+        ]),
+        _card(w, 'Tempo & macros', Icons.tune, [
+          _slider('Tempo', (l.tempo - 40) / 200, (v) => _edit((p) => p.live.tempo = (40 + v * 200).roundToDouble()), '${l.tempo.round()} BPM'),
+          const SizedBox(height: 4),
+          Obx(() {
+            final m = MacroBank.to;
+            return Column(children: [
+              for (var k = 0; k < MacroBank.count; k++)
+                Row(children: [
+                  SizedBox(width: 66, child: Text(m.names[k], style: Qs.small, overflow: TextOverflow.ellipsis)),
+                  Expanded(child: QsSlider(value: m.values[k], onChanged: (v) => m.set(k, v))),
+                  SizedBox(
+                    width: 64,
+                    child: TextButton(
+                      style: TextButton.styleFrom(padding: EdgeInsets.zero, minimumSize: const Size(0, 26)),
+                      onPressed: () => m.learn(k),
+                      onLongPress: () => m.forget(k),
+                      child: Text(
+                        m.learning.value == k ? 'Move a knob…' : (m.controllerOf(k) == null ? 'Learn' : 'CC ${m.controllerOf(k)}'),
+                        style: TextStyle(fontSize: 10.5, color: m.learning.value == k ? Qs.purple : Qs.muted),
+                      ),
+                    ),
+                  ),
+                ]),
+            ]);
+          }),
+          Text('Learn, then move a knob, slider or pedal on any keyboard. Hold to forget. Use a macro in the mod matrix to choose what it moves.',
+              style: TextStyle(color: Qs.faint, fontSize: 11)),
+        ]),
         _card(w, 'Mod matrix', Icons.hub_outlined, [
           for (var k = 0; k < 8; k++)
             Row(children: [
@@ -266,14 +352,20 @@ class _SynthPanelState extends State<SynthPanel> {
         onChanged: (v) => v == null ? null : onChanged(v),
       );
 
+  Widget _labeled(String label, Widget child) => Row(children: [
+        SizedBox(width: 66, child: Text(label, style: Qs.small)),
+        Expanded(child: child),
+      ]);
+
   static double _snap(double v, {double to = 0}) => (v - to).abs() < 0.04 ? to : v;
   static String _hz(double v) => v >= 1000 ? '${(v / 1000).toStringAsFixed(v >= 10000 ? 1 : 2)} kHz' : '${v.round()} Hz';
 
-  Widget _osc(double width, int i, SynthOsc o) {
+  Widget _osc(double width, int i, SynthOsc o, {bool live = false}) {
     final shape = o.wave.shapeLabel;
     return _card(width, 'Oscillator ${i + 1}', Icons.waves, [
       Wrap(spacing: 4, runSpacing: 4, children: [
-        for (final w in SynthWave.values) QsPill(w.label, dense: true, selected: o.wave == w, onTap: () => _edit((p) => p.oscs[i].wave = w)),
+        for (final w in SynthWave.values)
+          if (live || !w.liveOnly || o.wave == w) QsPill(w.label, dense: true, selected: o.wave == w, onTap: () => _edit((p) => p.oscs[i].wave = w)),
       ]),
       const SizedBox(height: 6),
       Row(children: [
@@ -490,4 +582,55 @@ class _MsegPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_MsegPainter old) => true;
+}
+
+
+/// The step sequencer's steps: drag up and down across the bars.
+class _StepsEditor extends StatelessWidget {
+  const _StepsEditor({required this.steps, required this.onChanged});
+
+  final List<double> steps;
+  final ValueChanged<List<double>> onChanged;
+
+  void _at(Offset o, Size size) {
+    if (steps.isEmpty) return;
+    final k = (o.dx / size.width * steps.length).floor().clamp(0, steps.length - 1);
+    final v = (1 - o.dy / size.height * 2).clamp(-1.0, 1.0);
+    final next = [...steps];
+    next[k] = (v.abs() < 0.06 ? 0.0 : v).toDouble();
+    onChanged(next);
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+        final size = Size(box.maxWidth, 64);
+        return GestureDetector(
+          onTapDown: (d) => _at(d.localPosition, size),
+          onPanUpdate: (d) => _at(d.localPosition, size),
+          child: CustomPaint(size: size, painter: _StepsPainter(steps, Qs.purple, Qs.line)),
+        );
+      });
+}
+
+class _StepsPainter extends CustomPainter {
+  _StepsPainter(this.steps, this.color, this.line);
+
+  final List<double> steps;
+  final Color color, line;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mid = size.height / 2;
+    canvas.drawLine(Offset(0, mid), Offset(size.width, mid), Paint()..color = line);
+    if (steps.isEmpty) return;
+    final w = size.width / steps.length;
+    final fill = Paint()..color = color.withValues(alpha: 0.75);
+    for (var k = 0; k < steps.length; k++) {
+      final y = mid - steps[k] * mid;
+      canvas.drawRect(Rect.fromLTRB(k * w + 1, min(y, mid), (k + 1) * w - 1, max(y, mid) + (steps[k] == 0 ? 1 : 0)), fill);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_StepsPainter old) => old.steps != steps || old.color != color;
 }

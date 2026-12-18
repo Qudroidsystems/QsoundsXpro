@@ -55,7 +55,8 @@ class SynthEngine {
       final gain = o.level / sqrt(voices);
       // One table for all the unison voices, safe for the highest of them.
       final top = fo * pow(2, (voices == 1 ? 0 : o.spread) / 1200).toDouble();
-      final table = o.wave == SynthWave.fm ? null : _table(_spectrum(o.wave, o.shape, top));
+      final wave = o.wave.offline;
+      final table = wave == SynthWave.fm ? null : _table(_spectrum(wave, o.shape, top));
       for (var v = 0; v < voices; v++) {
         final cents = voices == 1 ? 0.0 : o.spread * (2 * v / (voices - 1) - 1);
         final fv = fo * pow(2, cents / 1200).toDouble();
@@ -148,6 +149,8 @@ class SynthEngine {
         }
       case SynthWave.fm:
         s[0] = 1; // (rendered directly)
+      case SynthWave.syncSaw || SynthWave.shNoise || SynthWave.alias:
+        s[0] = 1; // live engine only: callers pass [SynthWave.offline]
     }
     return (s, c);
   }

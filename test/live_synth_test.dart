@@ -1,11 +1,21 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qsounds_xpro/audio/keys/live_synth.dart';
+import 'package:qsounds_xpro/audio/keys/macros.dart';
 import 'package:qsounds_xpro/audio/keys/synth_patch.dart';
 import 'package:qsounds_xpro/audio/keys/tuning.dart';
 
 void main() {
+  // MacroBank saves through GetStorage, which asks path_provider for a folder.
+  setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final tmp = Directory.systemTemp.createTempSync('live_synth_test');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (_) async => tmp.path);
+  });
+
   test('Scala: 12-tone equal temperament gives the usual pitches', () {
     final (name, hz) = Tuning.fromScala('! et.scl\n12-TET\n 12\n!\n100.0\n200.\n300.\n400.\n500.\n600.\n700.\n800.\n900.\n1000.\n1100.\n2/1\n');
     expect(name, '12-TET');
@@ -50,9 +60,62 @@ void main() {
     expect(back.live.mods[0].used, isFalse);
     expect(back.live.mseg.length, 8);
     expect(back.live.msegLoop, isTrue);
-    expect(LiveMod.sources.last, 'Drawn env');
+    expect(LiveMod.sources[10], 'Drawn env');
     // The rendered sound does not change with live settings.
     expect(p.soundJson().containsKey('live'), isFalse);
+  });
+
+  test('Surge-style settings survive saving and loading; old patches get the defaults', () {
+    final p = SynthPatch.factoryPatches.first.copyWith(id: 'y')
+      ..oscs[2].on = true
+      ..oscs[2].wave = SynthWave.syncSaw
+      ..live.fmRoute = 2
+      ..live.fmDepth = 0.7
+      ..live.ring12 = 0.4
+      ..live.sync3 = true
+      ..live.f2On = true
+      ..live.f2Type = 9
+      ..live.f2Cutoff = 900
+      ..live.filterRoute = 1
+      ..live.shaperType = 4
+      ..live.shaperDrive = 0.8
+      ..live.tempo = 96
+      ..live.lfos[5].shape = 5
+      ..live.lfos[5].sync = 0.25
+      ..live.lfos[5].steps = [1, 0, -1, 0.5]
+      ..live.rack[1] = LiveFx(type: 4, mix: 0.8, a: 1)
+      ..live.mods[2] = LiveMod(source: LiveMod.sources.indexOf('Macro 4'), destination: LiveMod.destinations.indexOf('Ring mod'), amount: 1);
+    final back = SynthPatch.fromJson(p.toJson());
+    expect(back.toJson(), p.toJson());
+    expect(back.oscs.length, 3);
+    expect(back.oscs[2].wave, SynthWave.syncSaw);
+    expect(back.live.lfos.length, 6);
+    expect(back.live.lfos[5].steps, [1, 0, -1, 0.5]);
+    expect(back.live.rack[1].type, 4);
+    expect(back.live.rack.length, 4);
+
+    final old = SynthPatch.fromJson({'id': 'old', 'name': 'Old', 'oscs': [SynthOsc().toJson(), SynthOsc().toJson()], 'live': {'lfos': [LiveLfo().toJson()]}});
+    expect(old.oscs.length, 3);
+    expect(old.oscs[2].on, isFalse);
+    expect(old.live.lfos.length, 6);
+    expect(old.live.f2On, isFalse);
+    // Live-only waves are rendered as their nearest wave when not played live.
+    expect(SynthWave.alias.offline, SynthWave.square);
+    expect(SynthWave.saw.offline, SynthWave.saw);
+  });
+
+  test('MIDI learn: the next knob moved turns the macro, sustain is never taken', () {
+    final m = MacroBank.to;
+    m.learn(2);
+    expect(m.onController(0, 64, 127), isFalse);
+    expect(m.onController(3, 21, 127), isTrue);
+    expect(m.controllerOf(2), 21);
+    expect(m.values[2], 1.0);
+    expect(m.onController(5, 21, 0), isTrue); // any channel, any keyboard
+    expect(m.values[2], 0.0);
+    expect(m.onController(0, 22, 64), isFalse);
+    m.forget(2);
+    expect(m.onController(0, 21, 64), isFalse);
   });
 
   final lib = QsSynthLib.instance;
@@ -60,7 +123,11 @@ void main() {
     for (final p in SynthPatch.factoryPatches) {
       final i = LiveSynthInstrument.create(p
         ..liveOn = true
-        ..live.mods[0] = LiveMod(source: LiveMod.sources.length - 1, destination: 8, amount: 0.5));
+        ..live.mods[0] = LiveMod(source: 10, destination: 8, amount: 0.5)
+        ..live.mods[1] = LiveMod(source: LiveMod.sources.indexOf('Macro 1'), destination: LiveMod.destinations.indexOf('Cutoff 2'), amount: 0.5)
+        ..live.f2On = true
+        ..live.lfos[4].shape = 5
+        ..live.rack[0] = LiveFx(type: 1 + SynthPatch.factoryPatches.indexOf(p) % 7, mix: 0.6));
       i.volume = 0; // silent: this only checks the calls
       i.noteOnCh(1, 60, 100);
       i.pressureCh(1, 90);

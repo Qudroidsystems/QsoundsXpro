@@ -1,3 +1,4 @@
+import 'macros.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart' show Icons;
@@ -476,6 +477,8 @@ class KeysService extends GetxService {
   }
 
   void controller(int number, int value, {int channel = 0}) {
+    // A knob learnt by a macro turns the macro instead (Keys › Synth › Macros).
+    if (MacroBank.to.onController(channel, number, value)) return;
     if (number == 64) sustain.value = value >= 64;
     for (final l in layers) {
       l.instrument?.controllerCh(channel, number, value);

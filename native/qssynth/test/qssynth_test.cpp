@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <vector>
 
 static int failures = 0;
@@ -233,6 +234,192 @@ int main()
 				CHECK(rms(b) > 0.001, "wave %d filter %d silent", wave, ft);
 				qs_synth_destroy(s);
 			}
+	}
+	{  // Every new wave on osc 3 and every filter type on both filters, every routing and shaper.
+		for (int wave = 6; wave <= 8; wave++)
+			for (int ft = 0; ft <= 9; ft++)
+				for (int route = 0; route <= 2; route++) {
+					const int s = qs_synth_create(R);
+					qs_synth_param(s, QS_OSC + QS_OSC_ON, 0);
+					qs_synth_param(s, QS_OSC3 + QS_OSC_ON, 1);
+					qs_synth_param(s, QS_OSC3 + QS_OSC_WAVE, static_cast<float>(wave));
+					qs_synth_param(s, QS_OSC3 + QS_OSC_UNISON, 3);
+					qs_synth_param(s, QS_FILTER_ON, 1);
+					qs_synth_param(s, QS_FILTER_TYPE, static_cast<float>(ft));
+					qs_synth_param(s, QS_RESONANCE, 0.9f);
+					qs_synth_param(s, QS_F2_ON, 1);
+					qs_synth_param(s, QS_F2_TYPE, static_cast<float>(9 - ft));
+					qs_synth_param(s, QS_F2_CUTOFF, 800);
+					qs_synth_param(s, QS_F2_RESONANCE, 0.7f);
+					qs_synth_param(s, QS_FILTER_ROUTE, static_cast<float>(route));
+					qs_synth_param(s, QS_SHAPER_TYPE, static_cast<float>((ft % 5) + 1));
+					qs_synth_param(s, QS_SHAPER_DRIVE, 0.6f);
+					qs_synth_param(s, QS_AMP_S, 1);
+					for (int n : {24, 48, 60, 72, 96}) qs_synth_midi(s, 0x90, n, 110);
+					const auto b = render(s, 0.5);
+					CHECK(clean(b), "osc3 wave %d filter %d route %d not clean", wave, ft, route);
+					CHECK(rms(b) > 0.001, "osc3 wave %d filter %d route %d silent", wave, ft, route);
+					qs_synth_destroy(s);
+				}
+	}
+	{  // FM: osc 2 into osc 1 adds overtones to a sine (more zero crossings); every route is clean.
+		auto run = [](int route, float depth) {
+			const int s = sine();
+			qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_ON, 1);
+			qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_WAVE, 0);
+			qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_LEVEL, 0);
+			qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_OCT, 1);
+			qs_synth_param(s, QS_OSC3 + QS_OSC_ON, 1);
+			qs_synth_param(s, QS_OSC3 + QS_OSC_WAVE, 0);
+			qs_synth_param(s, QS_OSC3 + QS_OSC_LEVEL, 0);
+			qs_synth_param(s, QS_FM_ROUTE, static_cast<float>(route));
+			qs_synth_param(s, QS_FM_DEPTH, depth);
+			qs_synth_midi(s, 0x90, 57, 100);
+			render(s, 0.05);
+			const auto b = render(s, 0.5);
+			CHECK(clean(b), "fm route %d not clean", route);
+			qs_synth_destroy(s);
+			return crossings(b);
+		};
+		const double plain = run(1, 0), fm = run(1, 0.8);
+		CHECK(std::fabs(plain - 440) < 4, "fm off crossings %.1f", plain);
+		CHECK(fm > plain * 1.5, "fm adds nothing: %.1f vs %.1f", fm, plain);
+		for (int route = 2; route <= 3; route++) CHECK(run(route, 0.8) > plain * 1.2, "fm route %d adds nothing", route);
+	}
+	{  // Hard sync: osc 2 a fifth up, synced to osc 1, repeats at osc 1's pitch.
+		const int s = qs_synth_create(R);
+		qs_synth_param(s, QS_OSC + QS_OSC_WAVE, 0);
+		qs_synth_param(s, QS_OSC + QS_OSC_LEVEL, 0);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_ON, 1);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_WAVE, 2);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_SEMI, 7);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_SHAPE, 1);
+		qs_synth_param(s, QS_SYNC2, 1);
+		qs_synth_param(s, QS_AMP_A, 0.001f);
+		qs_synth_param(s, QS_AMP_S, 1);
+		qs_synth_midi(s, 0x90, 45, 100);  // 110 Hz
+		render(s, 0.1);
+		const auto b = render(s, 0.2);
+		// One period of the note (436.36 samples at 110 Hz): the wave repeats every period.
+		double diff = 0, energy = 0;
+		const int per = static_cast<int>(R / 110.0 + 0.5);
+		for (int i = 0; i < 4000; i++) {
+			diff += std::fabs(b[(i + per) * 2] - b[i * 2]);
+			energy += std::fabs(b[i * 2]);
+		}
+		CHECK(energy > 1 && diff / energy < 0.35, "sync not at the note's pitch: %.2f", diff / energy);
+		qs_synth_destroy(s);
+	}
+	{  // Ring modulation: two sines at 220 and 330 Hz, only the ring: sum and difference (550, 110).
+		const int s = sine();
+		qs_synth_param(s, QS_OSC + QS_OSC_LEVEL, 0);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_ON, 1);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_WAVE, 0);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_SEMI, 7);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_FINE, 1.955f);
+		qs_synth_param(s, QS_OSC + QS_OSC_STRIDE + QS_OSC_LEVEL, 0);
+		qs_synth_param(s, QS_RING12, 1);
+		qs_synth_midi(s, 0x90, 57, 100);
+		render(s, 0.05);
+		const auto b = render(s, 1.0);
+		CHECK(clean(b) && rms(b) > 0.01, "ring silent");
+		// 110 Hz and 550 Hz together cross zero about 1100 times a second.
+		CHECK(std::fabs(crossings(b) - 1100) < 60, "ring crossings %.1f", crossings(b));
+		qs_synth_destroy(s);
+	}
+	{  // A tempo-synced LFO: one cycle a beat at 120 BPM (A3, 220 Hz, moved ±1 octave).
+		const int s = sine();
+		qs_synth_param(s, QS_TEMPO, 120);
+		qs_synth_param(s, QS_LFO3 + QS_LFO_SHAPE, 3);  // square: up half the beat, down the other
+		qs_synth_param(s, QS_LFO3 + QS_LFO_SYNC, 1);
+		qs_synth_param(s, QS_LFO3 + QS_LFO_RETRIG, 1);
+		qs_synth_mod(s, 0, QS_SRC_LFO3, QS_DST_PITCH, 0.5f);  // ±1 octave
+		qs_synth_midi(s, 0x90, 57, 100);
+		const auto b = render(s, 1.0);
+		// The first quarter second an octave up (440 Hz: 880 crossings), the next an octave down.
+		std::vector<float> up(b.begin() + 2000, b.begin() + 2 * 11000), down(b.begin() + 2 * 14000, b.begin() + 2 * 23000);
+		CHECK(std::fabs(crossings(up) - 880) < 20, "synced lfo up %.1f", crossings(up));
+		CHECK(std::fabs(crossings(down) - 220) < 15, "synced lfo down %.1f", crossings(down));
+		qs_synth_destroy(s);
+	}
+	{  // Step sequencer: steps of +1 and -1 octave; a macro scales the pitch too.
+		const int s = sine();
+		const float st[2] = {1, -1};
+		qs_synth_lfo_steps(s, 5, st, 2);
+		qs_synth_param(s, QS_LFO3 + 3 * 4 + QS_LFO_SHAPE, 5);
+		qs_synth_param(s, QS_LFO3 + 3 * 4 + QS_LFO_RATE, 2);
+		qs_synth_param(s, QS_LFO3 + 3 * 4 + QS_LFO_RETRIG, 1);
+		qs_synth_mod(s, 0, QS_SRC_LFO6, QS_DST_PITCH, 0.5f);
+		qs_synth_midi(s, 0x90, 57, 100);
+		render(s, 0.01);  // the steps arrive with the next block
+		const auto b = render(s, 0.5);
+		std::vector<float> up(b.begin() + 2000, b.begin() + 2 * 10000), down(b.begin() + 2 * 14000, b.begin() + 2 * 22000);
+		CHECK(std::fabs(crossings(up) - 880) < 30, "steps up %.1f", crossings(up));
+		CHECK(std::fabs(crossings(down) - 220) < 20, "steps down %.1f", crossings(down));
+		qs_synth_destroy(s);
+
+		const int m = sine();
+		qs_synth_param(m, QS_MACRO + 2, 1);
+		qs_synth_mod(m, 0, QS_SRC_MACRO3, QS_DST_PITCH, 0.5f);
+		qs_synth_midi(m, 0x90, 57, 100);
+		render(m, 0.05);
+		const auto c = render(m, 0.5);
+		CHECK(std::fabs(crossings(c) - 880) < 10, "macro pitch %.1f", crossings(c));
+		qs_synth_destroy(m);
+	}
+	{  // Every effect at strong settings stays clean and keeps sound coming.
+		for (int type = 1; type <= 7; type++) {
+			const int s = qs_synth_create(R);
+			qs_synth_param(s, QS_AMP_S, 1);
+			for (int k = 0; k < QS_FX_SLOTS; k++) {
+				const int b = QS_FX + k * QS_FX_STRIDE;
+				qs_synth_param(s, b + QS_FX_TYPE, static_cast<float>(k == 0 ? type : (type + k) % 8));
+				qs_synth_param(s, b + QS_FX_MIX, 1);
+				qs_synth_param(s, b + QS_FX_A, 0.9f);
+				qs_synth_param(s, b + QS_FX_B, 0.9f);
+				qs_synth_param(s, b + QS_FX_C, 0.95f);
+				qs_synth_param(s, b + QS_FX_D, k == 0 ? 0.8f : 0.5f);
+			}
+			for (int n : {36, 60, 72}) qs_synth_midi(s, 0x90, n, 110);
+			const auto b = render(s, 1.0);
+			// Boosts stack up across four slots (EQ after distortion), so only check it never runs away.
+			float peak = 0;
+			bool finite = true;
+			for (float x : b) {
+				finite = finite && std::isfinite(x);
+				peak = std::fmax(peak, std::fabs(x));
+			}
+			CHECK(finite && peak < 16, "fx %d runs away: peak %.1f", type, peak);
+			CHECK(rms(b) > 0.001, "fx %d silent", type);
+			qs_synth_destroy(s);
+		}
+	}
+	{  // EQ: a +12 dB low shelf makes a 60 Hz sine louder; 0.5 everywhere leaves it alone.
+		auto level = [](float low) {
+			const int s = sine();
+			qs_synth_param(s, QS_FX + QS_FX_TYPE, 6);
+			qs_synth_param(s, QS_FX + QS_FX_MIX, 1);
+			qs_synth_param(s, QS_FX + QS_FX_A, low);
+			qs_synth_midi(s, 0x90, 35, 100);  // B1, 61.7 Hz
+			render(s, 0.1);
+			const double r = rms(render(s, 0.5));
+			qs_synth_destroy(s);
+			return r;
+		};
+		const double flat = level(0.5), boost = level(1.0);
+		CHECK(boost > flat * 3, "eq low shelf %.3f vs %.3f", boost, flat);
+	}
+	{  // Frequency shifter: a 440 Hz sine shifted up by 250 Hz sounds at about 690 Hz.
+		const int s = sine();
+		qs_synth_param(s, QS_FX + QS_FX_TYPE, 7);
+		qs_synth_param(s, QS_FX + QS_FX_MIX, 1);
+		qs_synth_param(s, QS_FX + QS_FX_A, 0.75f);  // (0.5)^2 * 1000 = 250 Hz
+		qs_synth_param(s, QS_FX + QS_FX_B, 0);
+		qs_synth_midi(s, 0x90, 69, 100);
+		render(s, 0.1);
+		const auto b = render(s, 1.0);
+		CHECK(std::fabs(crossings(b) - 1380) < 40, "freq shift crossings %.1f", crossings(b));
+		qs_synth_destroy(s);
 	}
 	{  // Speed: 16 notes × 2 oscillators × 7 unison voices, filter, delay, reverb.
 		const int s = qs_synth_create(R);

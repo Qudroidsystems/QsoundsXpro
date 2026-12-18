@@ -25,7 +25,7 @@ void main() {
 
   test('loading clamps and fills in', () {
     final p = SynthPatch.fromJson({'id': 'a', 'oscs': [{'wave': 'nope', 'unison': 40, 'octave': 9}], 'attack': -1, 'sustain': 3});
-    expect(p.oscs.length, 2);
+    expect(p.oscs.length, 3);
     expect(p.oscs[0].wave, SynthWave.saw);
     expect(p.oscs[0].unison, 7);
     expect(p.oscs[0].octave, 3);

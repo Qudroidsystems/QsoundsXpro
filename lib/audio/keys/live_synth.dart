@@ -2,9 +2,11 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
+import 'package:get/get.dart';
 
 import '../../services/crash_log.dart';
 import 'instrument.dart';
+import 'macros.dart';
 import 'synth_patch.dart';
 
 /// The live synth engine (native/qssynth) through dart:ffi: Mac and Windows (Linux if built).
@@ -19,7 +21,17 @@ class QsSynthLib {
         _tuning = l.lookupFunction<Void Function(Int32, Pointer<Float>), void Function(int, Pointer<Float>)>('qs_synth_tuning'),
         _midi = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32), void Function(int, int, int, int)>('qs_synth_midi'),
         _allOff = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_all_notes_off'),
-        _error = l.lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>('qs_synth_error');
+        _error = l.lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>('qs_synth_error'),
+        _steps = _optional(() => l.lookupFunction<Void Function(Int32, Int32, Pointer<Float>, Int32), void Function(int, int, Pointer<Float>, int)>('qs_synth_lfo_steps'));
+
+  /// A function only newer builds of the library have (null in an older one: rebuild native/qssynth).
+  static T? _optional<T>(T Function() find) {
+    try {
+      return find();
+    } catch (_) {
+      return null;
+    }
+  }
 
   final int Function(double, int) _start;
   final int Function(double) _create;
@@ -31,6 +43,7 @@ class QsSynthLib {
   final void Function(int, int, int, int) _midi;
   final void Function(int) _allOff;
   final Pointer<Utf8> Function() _error;
+  final void Function(int, int, Pointer<Float>, int)? _steps;
 
   static QsSynthLib? _lib;
   static bool _tried = false;
@@ -41,21 +54,26 @@ class QsSynthLib {
   static QsSynthLib? get instance {
     if (_tried) return _lib;
     _tried = true;
+    for (final c in paths()) {
+      try {
+        return _lib = QsSynthLib._(DynamicLibrary.open(c));
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Where the library is looked for: next to the app (Windows), in the app bundle, or where
+  /// native/qssynth/build_mac.sh put it (Mac). Also used by stem separation's decoder on Windows.
+  static List<String> paths() {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final home = Platform.environment['HOME'] ?? '';
-    final candidates = Platform.isWindows
+    return Platform.isWindows
         ? ['$exeDir\\qssynth.dll', 'qssynth.dll']
         : Platform.isMacOS
             ? ['$exeDir/../Frameworks/libqssynth.dylib', '$home/Library/Application Support/QsoundsXpro/libqssynth.dylib', 'libqssynth.dylib']
             : Platform.isLinux
                 ? ['$exeDir/lib/libqssynth.so', 'libqssynth.so']
                 : const <String>[];
-    for (final c in candidates) {
-      try {
-        return _lib = QsSynthLib._(DynamicLibrary.open(c));
-      } catch (_) {}
-    }
-    return null;
   }
 
   static bool get available => instance != null;
@@ -83,6 +101,12 @@ const _ampA = 50, _modA = 54;
 const _lfo = 60;
 const _delayTime = 70, _delayFb = 71, _delayMix = 72, _revSize = 73, _revDamp = 74, _revMix = 75;
 const _msegLength = 76, _msegLoop = 77;
+const _osc3 = 80;
+const _lfo3 = 110, _tempo = 126, _macro = 130;
+const _fx = 160, _fxStride = 8;
+const _ring12 = 90, _ring23 = 91, _sync2 = 92, _sync3 = 93, _fmRoute = 94, _fmDepth = 95;
+const _f2On = 100, _f2Type = 101, _f2Cutoff = 102, _f2Res = 103, _f2KeyTrack = 104, _f2Env = 105;
+const _filterRoute = 106, _shaperType = 107, _shaperDrive = 108;
 
 /// A synth patch played live by the native engine: every note filtered and modulated as it
 /// plays, with MPE (per-note bend, pressure and slide) and microtuning.
@@ -94,6 +118,8 @@ class LiveSynthInstrument extends KeysInstrument {
     if (lib == null) throw 'The live synth engine is not installed (see native/qssynth).';
     final i = LiveSynthInstrument._(lib, lib.create(), p.name);
     i.apply(p);
+    // Macros are shared by every synth layer and can be turned from a keyboard (MIDI learn).
+    i._macros = ever<List<double>>(MacroBank.to.values, (_) => i._sendMacros());
     return i;
   }
 
@@ -110,6 +136,15 @@ class LiveSynthInstrument extends KeysInstrument {
   double _layerVolume = 0.8;
   String? _tuningKey;
   String? _msegKey;
+  final _stepsKeys = List<String?>.filled(6, null);
+  Worker? _macros;
+
+  void _sendMacros() {
+    final m = MacroBank.to.values;
+    for (var k = 0; k < MacroBank.count; k++) {
+      _p(_macro + k, m[k]);
+    }
+  }
 
   void _p(int id, double v) {
     if (!_gone) _lib._param(_id, id, v);
@@ -126,8 +161,8 @@ class LiveSynthInstrument extends KeysInstrument {
     _p(_bendRange, l.bendRange.toDouble());
     _p(_mpe, l.mpe ? 1 : 0);
     _p(_mpeRange, l.mpeRange.toDouble());
-    for (var i = 0; i < 2; i++) {
-      final o = p.oscs[i], b = _osc + i * _oscStride;
+    for (var i = 0; i < 3; i++) {
+      final o = p.oscs[i], b = i < 2 ? _osc + i * _oscStride : _osc3;
       _p(b, o.on ? 1 : 0);
       _p(b + 1, o.wave.index.toDouble());
       _p(b + 2, o.octave.toDouble());
@@ -148,16 +183,54 @@ class LiveSynthInstrument extends KeysInstrument {
     _p(_keyTrack, l.keyTrack);
     _p(_filterEnv, l.filterEnv);
     _p(_drive, l.drive);
+    _p(_f2On, l.f2On ? 1 : 0);
+    _p(_f2Type, l.f2Type.toDouble());
+    _p(_f2Cutoff, l.f2Cutoff);
+    _p(_f2Res, l.f2Resonance);
+    _p(_f2KeyTrack, l.f2KeyTrack);
+    _p(_f2Env, l.f2Env);
+    _p(_filterRoute, l.filterRoute.toDouble());
+    _p(_shaperType, l.shaperType.toDouble());
+    _p(_shaperDrive, l.shaperDrive);
+    _p(_fmRoute, l.fmRoute.toDouble());
+    _p(_fmDepth, l.fmDepth);
+    _p(_ring12, l.ring12);
+    _p(_ring23, l.ring23);
+    _p(_sync2, l.sync2 ? 1 : 0);
+    _p(_sync3, l.sync3 ? 1 : 0);
+    for (var k = 0; k < 4; k++) {
+      final f = l.rack[k], b = _fx + k * _fxStride;
+      _p(b, f.type.toDouble());
+      _p(b + 1, f.mix);
+      _p(b + 2, f.a);
+      _p(b + 3, f.b);
+      _p(b + 4, f.c);
+      _p(b + 5, f.d);
+    }
     final amp = [p.attack, p.decay, p.sustain, p.release], mod = [l.modA, l.modD, l.modS, l.modR];
     for (var k = 0; k < 4; k++) {
       _p(_ampA + k, amp[k]);
       _p(_modA + k, mod[k]);
     }
-    for (var k = 0; k < 2; k++) {
-      _p(_lfo + k * 4, l.lfos[k].shape.toDouble());
-      _p(_lfo + k * 4 + 1, l.lfos[k].rate);
-      _p(_lfo + k * 4 + 2, l.lfos[k].retrigger ? 1 : 0);
+    _p(_tempo, l.tempo);
+    for (var k = 0; k < 6; k++) {
+      final lfo = l.lfos[k], b = k < 2 ? _lfo + k * 4 : _lfo3 + (k - 2) * 4;
+      _p(b, lfo.shape.toDouble());
+      _p(b + 1, lfo.rate);
+      _p(b + 2, lfo.retrigger ? 1 : 0);
+      _p(b + 3, lfo.sync);
+      final key = lfo.steps.join(',');
+      if (key != _stepsKeys[k] && _lib._steps != null && lfo.steps.isNotEmpty) {
+        _stepsKeys[k] = key;
+        final buf = malloc<Float>(lfo.steps.length);
+        for (var i = 0; i < lfo.steps.length; i++) {
+          buf[i] = lfo.steps[i];
+        }
+        _lib._steps(_id, k, buf, lfo.steps.length);
+        malloc.free(buf);
+      }
     }
+    _sendMacros();
     for (var k = 0; k < 8; k++) {
       final m = l.mods[k];
       _lib._mod(_id, k, m.source, m.destination, m.amount);
@@ -236,6 +309,7 @@ class LiveSynthInstrument extends KeysInstrument {
   @override
   Future<void> dispose() async {
     if (_gone) return;
+    _macros?.dispose();
     allNotesOff();
     await Future<void>.delayed(const Duration(milliseconds: 60));
     _gone = true;

@@ -65,7 +65,8 @@ class _StemsScreenState extends State<StemsScreen> {
       where = pick;
     }
     if (where == 'device') {
-      if (!await SeparatorModel.present() && !await _confirmModelDownload()) return;
+      final sep = SeparatorModel.forStems(stems);
+      if (!await sep.present() && !await _confirmModelDownload(sep, stems)) return;
       StemsService.to.separateHere(s, stemCount: stems).catchError((Object e) {
         if (mounted) Toaster.show(context, 'Not separated: ${'$e'.replaceFirst('Exception: ', '')}');
       });
@@ -105,14 +106,15 @@ class _StemsScreenState extends State<StemsScreen> {
         ),
       );
 
-  Future<bool> _confirmModelDownload() async =>
+  Future<bool> _confirmModelDownload(SeparatorModel sep, int stems) async =>
       await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
           backgroundColor: Qs.raised,
           title: Text('Download the separator?', style: TextStyle(color: Qs.text)),
           content: Text(
-            'Separating on this computer needs a 166 MB model, downloaded once and kept for every song after. '
+            '${stems == 6 ? 'Separating into 6 stems' : 'Separating'} on this computer needs a ${sep.size} model, '
+            'downloaded once and kept for every song after. '
             'You can keep playing the song while it downloads.',
             style: TextStyle(color: Qs.muted),
           ),
@@ -152,6 +154,12 @@ class _StemsScreenState extends State<StemsScreen> {
             onTap: () => Navigator.pop(c, 'sep4'),
           ),
           ListTile(
+            leading: Icon(Icons.call_split, color: Qs.magenta),
+            title: Text('Separate into 6 stems'),
+            subtitle: Text('Adds guitar and piano · takes longer', style: Qs.small),
+            onTap: () => Navigator.pop(c, 'sep6'),
+          ),
+          ListTile(
             leading: Icon(Icons.call_split, color: Qs.cyan),
             title: Text('Separate into vocals + instrumental'),
             subtitle: Text('2 stems · faster', style: Qs.small),
@@ -184,12 +192,13 @@ class _StemsScreenState extends State<StemsScreen> {
     if (paths.isEmpty) return;
     try {
       switch (choice) {
+        case 'sep6':
         case 'sep4':
         case 'sep2':
           // Open it here at once; the separation runs in the background and swaps in the stems.
           final song = await StemsService.to.openMix(paths.first);
           await _open(song);
-          unawaited(_separate(song, choice == 'sep2' ? 2 : 4));
+          unawaited(_separate(song, int.parse(choice.substring(3))));
         case 'stems':
           await _open(await StemsService.to.openStems(paths));
         case 'mix':
@@ -603,6 +612,8 @@ class _TopBar extends StatelessWidget {
                   s.stems[i].solo = false;
                 }
                 p.setStemVolume(0, s!.stems.first.volume);
+              case 'sep6':
+                onSeparate?.call(6);
               case 'sep4':
                 onSeparate?.call(4);
               case 'sep2':
@@ -614,6 +625,7 @@ class _TopBar extends StatelessWidget {
           },
           itemBuilder: (c) => [
             if (s != null && StemsService.canSeparate(s)) ...[
+              PopupMenuItem(value: 'sep6', child: Text('Separate into 6 stems (adds guitar, piano)')),
               PopupMenuItem(value: 'sep4', child: Text('Separate into 4 stems')),
               PopupMenuItem(value: 'sep2', child: Text('Separate into vocals + instrumental')),
               PopupMenuDivider(),

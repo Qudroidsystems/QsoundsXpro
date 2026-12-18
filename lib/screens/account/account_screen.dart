@@ -8,6 +8,7 @@ import '../../core/config.dart';
 import '../../core/storage.dart';
 import '../../services/stems_service.dart';
 import '../../audio/separator/demucs.dart';
+import '../../audio/separator/separator_model.dart';
 import '../../ui/tokens.dart';
 import '../../ui/widgets.dart';
 import '../../widgets/cockpit_widgets.dart';
@@ -152,7 +153,7 @@ class _SeparateWhereState extends State<_SeparateWhere> {
       const SizedBox(height: 6),
       Text(
         here
-            ? 'On this computer works offline; the first time it downloads a 166 MB model.'
+            ? 'On this computer works offline; the first time it downloads a ${SeparatorModel.four.size} model (${SeparatorModel.six.size} more for 6 stems).'
             : 'Separating on this device isn\'t available yet, so songs go to the server.',
         style: TextStyle(color: Qs.faint, fontSize: 12),
       ),

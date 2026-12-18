@@ -19,30 +19,38 @@ class LocalStem {
   final List<double> peaks;
 }
 
-/// Stem separation on this computer: HT-Demucs v4 (4 stems) as an ONNX model, run with ONNX
+/// Stem separation on this computer: HT-Demucs v4 (4 or 6 stems) as an ONNX model, run with ONNX
 /// Runtime in a background isolate. The song is cut into 7.8 s pieces that overlap by a quarter,
 /// and the pieces' stems are cross-faded back together and written straight to WAV files, so a
 /// long song never has to fit in memory as stems.
 ///
-/// The model: input `mix` (1, 2, 343980) at 44.1 kHz, output `stems` (1, 4, 2, 343980) in the
-/// order drums, bass, other, vocals.
+/// The models: input `mix` (1, 2, 343980) at 44.1 kHz, output `stems` (1, S, 2, 343980) with
+/// S = 4 (drums, bass, other, vocals) or 6 (the same, then guitar, piano).
 class Demucs {
   Demucs._();
 
   static const rate = 44100;
   static const segment = 343980; // 7.8 s
   static const sources = ['Drums', 'Bass', 'Other', 'Vocals'];
+  static const sources6 = ['Drums', 'Bass', 'Other', 'Vocals', 'Guitar', 'Piano'];
+
+  /// The files a separation writes, given the model's [modelSources] and the [stems] asked for:
+  /// 2 is vocals and everything else added up; otherwise one file per source.
+  static List<String> outputNames(List<String> modelSources, int stems) =>
+      stems == 2 ? const ['Vocals', 'Instrumental'] : modelSources;
 
   /// Whether this computer can separate songs (the audio decoder and ONNX Runtime are here).
   static bool get supported => (Platform.isMacOS || Platform.isLinux || Platform.isWindows) && AudioDecode.instance != null;
 
-  /// Separates [input] into [outDir] with the model at [model]. [stems]: 4 (drums, bass, other,
-  /// vocals) or 2 (vocals and instrumental). [onProgress] gets 0–1. Cancel with [cancel].
+  /// Separates [input] into [outDir] with the model at [model], whose outputs are
+  /// [modelSources] in order. [stems]: as many as the model gives (4 or 6), or 2 (vocals and
+  /// instrumental). [onProgress] gets 0–1. Cancel with [cancel].
   static Future<List<LocalStem>> separate({
     required String model,
     required String input,
     required String outDir,
     int stems = 4,
+    List<String> modelSources = sources,
     void Function(double)? onProgress,
     Completer<void>? cancel,
   }) async {
@@ -51,7 +59,7 @@ class Demucs {
     final done = Completer<List<LocalStem>>();
     final isolate = await Isolate.spawn(
       _work,
-      _Job(port.sendPort, model, input, outDir, stems),
+      _Job(port.sendPort, model, input, outDir, stems, modelSources),
       onError: errors.sendPort,
       debugName: 'stem separation',
     );
@@ -115,12 +123,15 @@ class Demucs {
       window[segment - 1 - i] = f;
     }
 
-    // What gets written: 4 stems, or vocals + everything else.
-    final names = job.stems == 2 ? const ['Vocals', 'Instrumental'] : sources;
+    // What gets written: every source, or vocals + everything else.
+    final n = job.sources.length;
+    final vocals = job.sources.indexOf('Vocals');
+    if (vocals < 0) throw 'The separator has no vocals output.';
+    final names = outputNames(job.sources, job.stems);
     final writers = [for (final n in names) _WavWriter('${job.outDir}${Platform.pathSeparator}$n.wav', total)];
 
     // Running sums for the piece being built (cross-fades span two pieces).
-    final acc = [for (var s = 0; s < 4; s++) [Float32List(segment), Float32List(segment)]];
+    final acc = [for (var s = 0; s < n; s++) [Float32List(segment), Float32List(segment)]];
     final weight = Float32List(segment);
     final input = Float32List(2 * segment);
     final data = calloc<Pointer<Void>>();
@@ -143,8 +154,8 @@ class Demucs {
         final out = outs.first!;
         final status = getData(Pointer<Void>.fromAddress(out.address), data);
         if (status.address != 0) throw 'The separator could not read its result.';
-        final stems = data.value.cast<Float>().asTypedList(4 * 2 * segment);
-        for (var s = 0; s < 4; s++) {
+        final stems = data.value.cast<Float>().asTypedList(n * 2 * segment);
+        for (var s = 0; s < n; s++) {
           for (var ch = 0; ch < 2; ch++) {
             final a = acc[s][ch];
             final base = (s * 2 + ch) * segment;
@@ -163,9 +174,9 @@ class Demucs {
         // Everything before the next piece's start is final: write it, then slide along.
         final last = c == chunks - 1;
         final ready = last ? len : stride;
-        _write(writers, acc, weight, ready, job.stems);
+        _write(writers, acc, weight, ready, job.stems, vocals);
         if (!last) {
-          for (var s = 0; s < 4; s++) {
+          for (var s = 0; s < n; s++) {
             for (var ch = 0; ch < 2; ch++) {
               final a = acc[s][ch];
               a.setRange(0, segment - stride, a, stride);
@@ -191,16 +202,16 @@ class Demucs {
     }
   }
 
-  static void _write(List<_WavWriter> writers, List<List<Float32List>> acc, Float32List weight, int n, int stems) {
+  static void _write(List<_WavWriter> writers, List<List<Float32List>> acc, Float32List weight, int n, int stems, int vocals) {
     for (var w = 0; w < writers.length; w++) {
       final l = Float32List(n), r = Float32List(n);
       for (var i = 0; i < n; i++) {
         final k = max(weight[i], 1e-8);
         if (stems == 2) {
-          // Vocals, or the other three added up.
-          final from = w == 0 ? 3 : 0, to = w == 0 ? 4 : 3;
+          // Vocals, or all the others added up.
           var a = 0.0, b = 0.0;
-          for (var s = from; s < to; s++) {
+          for (var s = 0; s < acc.length; s++) {
+            if ((s == vocals) != (w == 0)) continue;
             a += acc[s][0][i];
             b += acc[s][1][i];
           }
@@ -224,13 +235,16 @@ class SeparationCancelled implements Exception {
 }
 
 class _Job {
-  const _Job(this.port, this.model, this.input, this.outDir, this.stems);
+  const _Job(this.port, this.model, this.input, this.outDir, this.stems, this.sources);
 
   final SendPort port;
   final String model;
   final String input;
   final String outDir;
   final int stems;
+
+  /// The model's outputs, in order.
+  final List<String> sources;
 }
 
 /// Writes 16-bit stereo WAV as it goes, and keeps a 800-point waveform outline.

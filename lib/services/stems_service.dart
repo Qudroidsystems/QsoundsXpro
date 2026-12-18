@@ -90,8 +90,8 @@ class StemsService extends GetxService {
 
   bool separatingHere(Song s) => _cancels.containsKey(s.id);
 
-  /// Splits a song (only its mix so far) into stems on this computer: the model is downloaded the
-  /// first time. The song plays as its mix meanwhile; the stems replace it when they are done.
+  /// Splits a song (only its mix so far) into [stemCount] stems (2, 4 or 6) on this computer:
+  /// the model for that count is downloaded the first time it is needed. The song plays as its mix meanwhile; the stems replace it when they are done.
   Future<void> separateHere(Song song, {int stemCount = 4}) async {
     if (_cancels.containsKey(song.id)) return;
     final cancel = Completer<void>();
@@ -110,12 +110,13 @@ class StemsService extends GetxService {
     }
 
     try {
+      final sep = SeparatorModel.forStems(stemCount);
       String model;
-      if (await SeparatorModel.present()) {
-        model = (await SeparatorModel.file()).path;
+      if (await sep.present()) {
+        model = (await sep.file()).path;
       } else {
         model = await Future.any([
-          SeparatorModel.ensure(onProgress: (p) => tell('Downloading the separator (166 MB, once) ·', p)),
+          sep.ensure(onProgress: (p) => tell('Downloading the separator (${sep.size}, once) ·', p)),
           cancel.future.then<String>((_) => throw const SeparationCancelled()),
         ]);
       }
@@ -126,6 +127,7 @@ class StemsService extends GetxService {
         input: source,
         outDir: dir.path,
         stems: stemCount,
+        modelSources: sep.sources,
         cancel: cancel,
         onProgress: (p) => tell('Separating on this computer ·', p),
       );

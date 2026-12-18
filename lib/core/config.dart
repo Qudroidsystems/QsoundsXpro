@@ -30,6 +30,11 @@ class AppConfig {
     return 'http://$host/Qsounds/public';
   }
 
+  /// Where songs are split into stems when the user hasn't chosen: 'device' (this computer, where
+  /// it can) or 'server'. Set when building: --dart-define=QSOUNDS_SEPARATE=server once the
+  /// server separates songs for everyone. Users can still pick either in Account › Stems.
+  static const String separateDefault = String.fromEnvironment('QSOUNDS_SEPARATE', defaultValue: 'device');
+
   /// The licence website for the desktop editions (for example https://qsounds.app).
   /// Set when building: --dart-define=QSOUNDS_LICENSE_URL=https://… --dart-define=QSOUNDS_PUBLIC_KEY=…
   static const String licenseUrl = String.fromEnvironment('QSOUNDS_LICENSE_URL');

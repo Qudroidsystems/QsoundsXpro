@@ -28,6 +28,9 @@ dependencies:
   flutter_midi_command: ">=1.0.3 <1.4.0" # 1.4 needs Dart 3.12; the MIDI code is the same
   ffi: ^2.1.0
 
+  # Stem separation on this computer: HT-Demucs as an ONNX model (lib/audio/separator)
+  onnxruntime_v2: ^1.23.2+2
+
   # Sign in with Google / Apple
   google_sign_in: ^7.2.0
   sign_in_with_apple: ^7.0.1

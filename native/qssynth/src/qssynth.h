@@ -106,6 +106,12 @@ QS_API int qs_synth_voices(int instance);
 
 QS_API const char* qs_synth_error(void);
 
+/* Decoding for stem separation (src/qsdecode.cpp): a file as interleaved stereo float at
+ * sampleRate; frames in *framesOut. Free with qs_decode_free. Null on failure (qs_decode_error). */
+QS_API float* qs_decode_file(const char* pathUtf8, int sampleRate, unsigned long long* framesOut);
+QS_API void qs_decode_free(float* samples);
+QS_API const char* qs_decode_error(void);
+
 #ifdef __cplusplus
 }
 #endif

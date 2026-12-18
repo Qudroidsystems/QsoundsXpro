@@ -34,6 +34,11 @@ class Store {
   static String get layout => _box.read<String>('ui_layout') ?? 'pro';
   static Future<void> setLayout(String v) => _box.write('ui_layout', v);
 
+  /// Where songs are split into stems: 'device' (this computer), 'server' or 'ask' each time.
+  /// Null until chosen: this computer where it can, the server elsewhere.
+  static String? get separateWhere => _box.read<String>('separate_where');
+  static Future<void> setSeparateWhere(String v) => _box.write('separate_where', v);
+
   /// The Pro window's main area: tracks | sequencer | stems | recorder | practice | sounds.
   static String get workspace => _box.read<String>('ui_workspace') ?? 'tracks';
   static Future<void> setWorkspace(String v) => _box.write('ui_workspace', v);

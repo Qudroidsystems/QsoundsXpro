@@ -6,6 +6,8 @@ import '../../controllers/account.dart';
 import '../../core/cockpit.dart';
 import '../../core/config.dart';
 import '../../core/storage.dart';
+import '../../services/stems_service.dart';
+import '../../audio/separator/demucs.dart';
 import '../../ui/tokens.dart';
 import '../../ui/widgets.dart';
 import '../../widgets/cockpit_widgets.dart';
@@ -103,6 +105,8 @@ class AccountScreen extends StatelessWidget {
           ]),
         ),
         const SizedBox(height: 16),
+        const CPanel(title: 'Stems', child: _SeparateWhere()),
+        const SizedBox(height: 16),
         Center(
           child: Column(children: [
             Image.asset('assets/logos/qsounds_icon.png', width: 48, height: 48),
@@ -117,6 +121,44 @@ class AccountScreen extends StatelessWidget {
   }
 }
 
+
+/// Where songs are split into stems: this computer, the Qsounds server, or ask each time.
+class _SeparateWhere extends StatefulWidget {
+  const _SeparateWhere();
+
+  @override
+  State<_SeparateWhere> createState() => _SeparateWhereState();
+}
+
+class _SeparateWhereState extends State<_SeparateWhere> {
+  @override
+  Widget build(BuildContext context) {
+    final here = Demucs.supported;
+    final now = StemsService.whereToSeparate();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('Separate songs', style: TextStyle(color: Qs.muted)),
+      const SizedBox(height: 8),
+      Wrap(spacing: 8, children: [
+        for (final m in {if (here) 'device': 'On this computer', 'server': 'On the Qsounds server', if (here) 'ask': 'Ask each time'}.entries)
+          ChoiceChip(
+            label: Text(m.value),
+            selected: now == m.key,
+            onSelected: (_) async {
+              await Store.setSeparateWhere(m.key);
+              setState(() {});
+            },
+          ),
+      ]),
+      const SizedBox(height: 6),
+      Text(
+        here
+            ? 'On this computer works offline; the first time it downloads a 166 MB model.'
+            : 'Separating on this device isn\'t available yet, so songs go to the server.',
+        style: TextStyle(color: Qs.faint, fontSize: 12),
+      ),
+    ]);
+  }
+}
 
 /// A small preview of a look: its background, panel and accent. Tap to use it.
 class _ThemeSwatch extends StatelessWidget {

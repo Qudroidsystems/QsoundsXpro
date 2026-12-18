@@ -1,6 +1,5 @@
-/* The miniaudio implementation, compiled once. Playback only. */
+/* The miniaudio implementation, compiled once: playback, and decoding for qs_decode_file. */
 #define MINIAUDIO_IMPLEMENTATION
-#define MA_NO_DECODING
 #define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #define MA_NO_RESOURCE_MANAGER

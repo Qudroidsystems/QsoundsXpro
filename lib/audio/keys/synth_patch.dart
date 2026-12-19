@@ -13,7 +13,8 @@ enum SynthWave {
   // Live engine only (played by the nearest wave above when rendered into notes):
   syncSaw('Sync saw'),
   shNoise('S&H noise'),
-  alias('Alias');
+  alias('Alias'),
+  string('String');
 
   const SynthWave(this.label);
 
@@ -28,6 +29,7 @@ enum SynthWave {
         syncSaw => 'Sync',
         shNoise => 'Smooth',
         alias => 'Steps',
+        string => 'Ring',
         _ => null,
       };
 
@@ -39,6 +41,7 @@ enum SynthWave {
         syncSaw => saw,
         shNoise => saw,
         alias => square,
+        string => triangle,
         _ => this,
       };
 }
@@ -307,6 +310,18 @@ class SynthPatch {
       SynthOsc(wave: SynthWave.square, shape: 0.25),
       SynthOsc(on: false),
     ], attack: 0.001, decay: 0.2, sustain: 0.6, release: 0.05, fx: KeysFx(crushOn: true, crushRate: 11000, crushBits: 6)),
+    SynthPatch(id: 'f_string', name: 'Plucked String', category: 'Plucks & keys', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.string, shape: 0.68, unison: 2, spread: 3),
+      SynthOsc(on: false),
+    ], attack: 0.001, decay: 4, sustain: 1, release: 0.35, liveOn: true, live: LiveSettings(filterOn: false, reverbMix: 0.16, reverbSize: 0.5)),
+    SynthPatch(id: 'f_tape_harp', name: 'Tape Harp', category: 'Plucks & keys', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.string, shape: 0.85, unison: 2, spread: 5),
+      SynthOsc(wave: SynthWave.sine, octave: 1, level: 0.12),
+    ], attack: 0.001, decay: 4, sustain: 0.9, release: 1.4, liveOn: true, live: LiveSettings(filterOn: false, rack: [LiveFx(type: 9, mix: 0.85, a: 0.25, b: 0.5, c: 0.55, d: 0.15)], delayTime: 0.42, delayFeedback: 0.4, delayMix: 0.22, reverbMix: 0.3, reverbSize: 0.8)),
+    SynthPatch(id: 'f_slow_lead', name: 'Late Vibrato Lead', category: 'Leads', factory: true, oscs: [
+      SynthOsc(wave: SynthWave.saw, shape: 0.75, unison: 3, spread: 9),
+      SynthOsc(wave: SynthWave.square, shape: 0.3, octave: -1, level: 0.3),
+    ], attack: 0.01, decay: 0.5, sustain: 0.9, release: 0.3, liveOn: true, live: LiveSettings(filterType: 5, cutoff: 2600, resonance: 0.25, mono: true, glide: 0.08, lfos: [LiveLfo(rate: 5.4, delay: 0.35, fade: 0.8)], mods: [LiveMod(source: 1, destination: 1, amount: 0.015)], delayTime: 0.375, delayFeedback: 0.3, delayMix: 0.18, reverbMix: 0.15)),
   ];
 }
 
@@ -359,11 +374,12 @@ class LiveSettings {
     this.shaperType = 0,
     this.shaperDrive = 0.3,
     this.tempo = 120,
+    this.followTempo = false,
     List<LiveFx>? rack,
   })  : rack = [...(rack ?? const <LiveFx>[]).take(4), for (var k = rack?.length ?? 0; k < 4; k++) LiveFx()],
         mseg = mseg ?? MsegPoint.shapes['Rise and fall']!(),
         lfos = [...(lfos ?? [LiveLfo(), LiveLfo(rate: 0.5)]).take(6), for (var k = lfos?.length ?? 2; k < 6; k++) LiveLfo(rate: 1)],
-        mods = mods ?? List.generate(8, (_) => LiveMod());
+        mods = [...(mods ?? const <LiveMod>[]).take(modSlots), for (var k = mods?.length ?? 0; k < modSlots; k++) LiveMod()];
 
   /// 0 low-pass 12 dB, 1 low-pass 24 dB, 2 high-pass, 3 band-pass, 4 notch.
   bool filterOn;
@@ -414,8 +430,13 @@ class LiveSettings {
   int filterRoute, shaperType;
   double shaperDrive;
 
-  /// Beats per minute for LFOs synced to the tempo.
+  /// Beats per minute for LFOs synced to the tempo; with [followTempo], the app's own tempo (what
+  /// plays, or played last) is used instead.
   double tempo;
+  bool followTempo;
+
+  /// Slots in the modulation matrix.
+  static const modSlots = 16;
 
   /// The effects rack: four slots played in order, before the delay and reverb.
   final List<LiveFx> rack;
@@ -470,6 +491,7 @@ class LiveSettings {
         'shaperType': shaperType,
         'shaperDrive': shaperDrive,
         'tempo': tempo,
+        if (followTempo) 'followTempo': true,
         if (rack.any((f) => f.type != 0)) 'rack': [for (final f in rack) f.toJson()],
         if (tuning != null) 'tuningName': tuningName,
         if (tuning != null) 'tuning': tuning,
@@ -500,7 +522,7 @@ class LiveSettings {
       modS: n('modS', 0, 0, 1),
       modR: n('modR', d.modR, 0.01, 8),
       lfos: [...lfos.take(6), for (var k = lfos.length; k < 6; k++) k < 2 ? LiveLfo() : LiveLfo(rate: 1)],
-      mods: [...mods.take(8), for (var k = mods.length; k < 8; k++) LiveMod()],
+      mods: mods,
       poly: i('poly', 16, 1, 32),
       mono: j['mono'] == true,
       glide: n('glide', 0, 0, 2),
@@ -534,6 +556,7 @@ class LiveSettings {
       shaperType: i('shaperType', 0, 0, shaperTypes.length - 1),
       shaperDrive: n('shaperDrive', d.shaperDrive, 0, 1),
       tempo: n('tempo', 120, 20, 400),
+      followTempo: j['followTempo'] == true,
       rack: [for (final f in (j['rack'] as List? ?? const [])) if (f is Map) LiveFx.fromJson(f)],
     );
   }
@@ -560,7 +583,7 @@ class MsegPoint {
 
 /// A low-frequency oscillator of the live engine.
 class LiveLfo {
-  LiveLfo({this.shape = 0, this.rate = 2, this.retrigger = false, this.sync = 0, List<double>? steps})
+  LiveLfo({this.shape = 0, this.rate = 2, this.retrigger = false, this.sync = 0, this.delay = 0, this.fade = 0, List<double>? steps})
       : steps = steps ?? [1, -1, 0.5, -0.5, 1, -1, 0.5, -0.5];
 
   /// 0 sine, 1 triangle, 2 saw, 3 square, 4 random, 5 steps.
@@ -569,6 +592,9 @@ class LiveLfo {
 
   /// 0: free, at [rate]. Otherwise one cycle every [sync] beats of the synth's tempo.
   double sync;
+
+  /// Seconds after a note starts before the LFO sets in, and how long it takes to fade in (0…10).
+  double delay, fade;
 
   /// The step sequencer's steps (1…16), each −1…1.
   List<double> steps;
@@ -581,7 +607,7 @@ class LiveLfo {
 
   static const shapes = ['Sine', 'Triangle', 'Saw', 'Square', 'Random', 'Steps'];
 
-  Map<String, dynamic> toJson() => {'shape': shape, 'rate': rate, 'retrigger': retrigger, 'sync': sync, 'steps': steps};
+  Map<String, dynamic> toJson() => {'shape': shape, 'rate': rate, 'retrigger': retrigger, 'sync': sync, 'steps': steps, if (delay > 0) 'delay': delay, if (fade > 0) 'fade': fade};
 
   factory LiveLfo.fromJson(Map j) {
     final st = [for (final x in (j['steps'] as List? ?? const [])) if (x is num) x.toDouble().clamp(-1.0, 1.0)];
@@ -590,12 +616,13 @@ class LiveLfo {
       rate: ((j['rate'] as num?)?.toDouble() ?? 2).clamp(0.01, 30).toDouble(),
       retrigger: j['retrigger'] == true,
       sync: ((j['sync'] as num?)?.toDouble() ?? 0).clamp(0, 16).toDouble(),
+      delay: ((j['delay'] as num?)?.toDouble() ?? 0).clamp(0, 10).toDouble(),
+      fade: ((j['fade'] as num?)?.toDouble() ?? 0).clamp(0, 10).toDouble(),
       steps: st.isEmpty ? null : st.take(16).toList(),
     );
   }
 }
 
-/// One slot of the modulation matrix: [source] moves [destination] by [amount] (−1…1).
 /// One slot of the live synth's effects rack (native/qssynth: QS_FX).
 class LiveFx {
   LiveFx({this.type = 0, this.mix = 0.5, this.a = 0.5, this.b = 0.5, this.c = 0.5, this.d = 0.5});
@@ -604,7 +631,7 @@ class LiveFx {
   int type;
   double mix, a, b, c, d;
 
-  static const types = ['Off', 'Phaser', 'Flanger', 'Chorus', 'Rotary', 'Distortion', 'EQ', 'Freq shifter'];
+  static const types = ['Off', 'Phaser', 'Flanger', 'Chorus', 'Rotary', 'Distortion', 'EQ', 'Freq shifter', 'Ring mod', 'Tape', 'Resonator'];
 
   /// What knobs A–D do for each type.
   static const knobs = <List<String>>[
@@ -616,6 +643,9 @@ class LiveFx {
     ['Drive', 'Tone', 'Type', 'Output'],
     ['Low', 'Mid', 'Mid freq', 'High'],
     ['Shift', 'Feedback', 'Stereo', ''],
+    ['Frequency', 'Shape', 'Stereo', ''],
+    ['Drive', 'Wow', 'Tone', 'Hiss'],
+    ['Pitch', 'Resonance', 'Spread', ''],
   ];
 
   List<double> get values => [a, b, c, d];
@@ -641,6 +671,7 @@ class LiveFx {
   }
 }
 
+/// One slot of the modulation matrix: [source] moves [destination] by [amount] (−1…1).
 class LiveMod {
   LiveMod({this.source = 0, this.destination = 0, this.amount = 0.5});
 

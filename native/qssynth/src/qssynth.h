@@ -2,9 +2,9 @@
  * qssynth — the live synth engine of QsoundsXpro's Keys. A plain C interface for dart:ffi.
  *
  * Written for QsoundsXpro (no third-party synth code). Each instance is one polyphonic synth:
- * three oscillators (sine, triangle, saw, pulse, wavetable, FM, sync saw, S&H noise, alias) with
+ * three oscillators (sine, triangle, saw, pulse, wavetable, FM, sync saw, S&H noise, alias, string) with
  * unison, FM between them, hard sync and ring modulation, sub and noise; two filters per note
- * (serial, parallel or one per side) with a waveshaper; two envelopes, two LFOs, an 8-slot
+ * (serial, parallel or one per side) with a waveshaper; two envelopes, six LFOs, a 16-slot
  * modulation matrix, glide, mono/legato, MPE, microtuning, and a delay and reverb. All instances mix to one sound card stream
  * (miniaudio), or render offline (qs_synth_render) for tests.
  *
@@ -34,7 +34,8 @@ enum {
 
 	/* oscillator i (0, 1) at QS_OSC + i * QS_OSC_STRIDE + field; oscillator 3 at QS_OSC3 + field.
 	   Waves: 0 sine, 1 triangle, 2 saw, 3 pulse, 4 wavetable, 5 FM, 6 sync saw (shape: the synced
-	   pitch, 1..8x), 7 S&H noise (shape: smoothness), 8 alias (shape: fewer steps). */
+	   pitch, 1..8x), 7 S&H noise (shape: smoothness), 8 alias (shape: fewer steps), 9 plucked
+	   string (shape: how long and bright it rings; unison 2 or more plays two strings). */
 	QS_OSC = 10,
 	QS_OSC_STRIDE = 10,
 	QS_OSC_ON = 0, QS_OSC_WAVE = 1, QS_OSC_OCT = 2, QS_OSC_SEMI = 3, QS_OSC_FINE = 4,
@@ -85,9 +86,13 @@ enum {
 	   app), that work as modulation sources. */
 	QS_MACRO = 130,
 
+	/* Per LFO (0..5): seconds after the note starts before the LFO sets in, and how long it then
+	   takes to fade in (both 0..10, 0 = at once). For each note, also when the LFO is shared. */
+	QS_LFO_DELAY = 140, QS_LFO_FADE = 146,
+
 	/* The effects rack: QS_FX_SLOTS slots, each at QS_FX + slot * QS_FX_STRIDE + field, before the
 	   delay and reverb. Type: 0 off, 1 phaser, 2 flanger, 3 chorus, 4 rotary speaker,
-	   5 distortion, 6 EQ, 7 frequency shifter. Mix 0..1 and four knobs A..D, all 0..1:
+	   5 distortion, 6 EQ, 7 frequency shifter, 8 ring modulator, 9 tape, 10 resonator. Mix 0..1 and four knobs A..D, all 0..1:
 	     phaser      A rate, B depth, C feedback, D stages (4, 8 or 12)
 	     flanger     A rate, B depth, C feedback (0.5 = none, below: negative), D delay
 	     chorus      A rate, B depth, C width, D delay
@@ -96,7 +101,11 @@ enum {
 	     distortion  A drive, B tone, C type (soft, hard, fold), D output
 	     EQ          A low shelf, B mid, D high shelf (0.5 = flat, ±12 dB), C mid frequency
 	     freq shift  A shift (0.5 = none, ±1 kHz), B feedback, C stereo (right side shifted the
-	                 other way) */
+	                 other way)
+	     ring mod    A frequency (20 Hz .. 5 kHz), B shape (sine .. square), C stereo
+	     tape        A drive, B wow and flutter, C tone, D hiss
+	     resonator   A pitch (55 Hz .. 1.76 kHz), B resonance, C spread of its three notes
+	                 (0 = one note, 0.5 = fifth and octave) */
 	QS_FX = 160, QS_FX_STRIDE = 8,
 	QS_FX_TYPE = 0, QS_FX_MIX = 1, QS_FX_A = 2, QS_FX_B = 3, QS_FX_C = 4, QS_FX_D = 5,
 
@@ -120,7 +129,7 @@ enum {
 	QS_DST_SHAPER_DRIVE, QS_DST_FM_DEPTH, QS_DST_RING,
 	QS_DST_LFO3_RATE, QS_DST_LFO4_RATE, QS_DST_LFO5_RATE, QS_DST_LFO6_RATE, QS_DST_DELAY_MIX, QS_DST_REVERB_MIX, QS_DST_COUNT
 };
-#define QS_MOD_SLOTS 8
+#define QS_MOD_SLOTS 16
 #define QS_FX_SLOTS 4
 
 /* Opens the sound card. Returns 1 on success. */

@@ -149,7 +149,7 @@ class SynthEngine {
         }
       case SynthWave.fm:
         s[0] = 1; // (rendered directly)
-      case SynthWave.syncSaw || SynthWave.shNoise || SynthWave.alias:
+      case SynthWave.syncSaw || SynthWave.shNoise || SynthWave.alias || SynthWave.string:
         s[0] = 1; // live engine only: callers pass [SynthWave.offline]
     }
     return (s, c);

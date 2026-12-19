@@ -502,6 +502,8 @@ struct Hilbert {
 	}
 };
 
+constexpr int kFxTypes = 10;
+
 struct FxSlot {
 	int type = 0;
 	float lfo = 0;
@@ -517,6 +519,10 @@ struct FxSlot {
 	// freq shifter
 	Hilbert hil[2];
 	float shPhase = 0, shFb[2] = {};
+	// ring modulator, tape, resonator
+	float ringPhase = 0, wowPhase = 0, flutterPhase = 0;
+	uint32_t hissSeed = 0x1234567;
+	Svf res[3][2];
 
 	void init(double rate) { md.init(static_cast<int>(rate * 0.05) + 8); }
 	void reset()
@@ -529,6 +535,7 @@ struct FxSlot {
 		split = tone = Biquad{};
 		for (auto& e : eq) e = Biquad{};
 		hil[0] = hil[1] = Hilbert{};
+		for (auto& f : res) f[0] = f[1] = Svf{};
 	}
 
 	// One block, in place. p: mix, a, b, c, d.
@@ -672,8 +679,112 @@ struct FxSlot {
 			}
 			break;
 		}
+		case 8: {  // ring modulator
+			const float inc = 20.f * std::pow(250.f, a) / fr;  // 20 Hz .. 5 kHz
+			const float sq = 1 + b * 12, norm = 1.f / std::tanh(sq);
+			for (int i = 0; i < n; i++) {
+				ringPhase += inc;
+				ringPhase -= std::floor(ringPhase);
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float m = std::sin(2 * kPi * (ringPhase + (ch ? c * 0.25f : 0.f)));
+					if (b > 0.001f) m = std::tanh(m * sq) * norm;
+					x[i] = x[i] * (1 - mix) + x[i] * m * mix;
+				}
+			}
+			break;
+		}
+		case 9: {  // tape: saturation, wow and flutter, the top rolled off, hiss
+			const float g = 1 + a * 7, trim = 1.f / (1 + a * 1.8f);
+			tone.set(3, 1500.f * std::pow(2.f, c * 3.7f), 0.707f, 0, fr);  // 1.5 .. 19 kHz
+			const float depth = b * b * 0.0025f * fr;
+			const float hiss = d * d * 0.02f;
+			for (int i = 0; i < n; i++) {
+				wowPhase += 0.7f / fr;
+				wowPhase -= std::floor(wowPhase);
+				flutterPhase += 7.3f / fr;
+				flutterPhase -= std::floor(flutterPhase);
+				const float wob = 0.5f + 0.42f * std::sin(2 * kPi * wowPhase) + 0.08f * std::sin(2 * kPi * flutterPhase);
+				md.write(L[i], R[i]);
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					hissSeed = hissSeed * 1664525u + 1013904223u;
+					const float w = static_cast<float>(static_cast<int32_t>(hissSeed)) / 2147483648.f;
+					float y = std::tanh(md.read(ch, 2 + depth * wob) * g) * trim;
+					y = tone.tick(y + w * hiss, ch);
+					x[i] = x[i] * (1 - mix) + y * mix;
+				}
+			}
+			break;
+		}
+		case 10: {  // resonator: three tuned bands that ring
+			const float hz = 55.f * std::pow(32.f, a);
+			const float k = 1.f / (2.f * std::pow(150.f, b));  // Q 2 .. 300
+			const float ratio[3] = {1, 1 + c, 1 + 2 * c};
+			float a1[3], a2[3], a3[3];
+			for (int v = 0; v < 3; v++) FilterCoefs::svf(hz * ratio[v], fr, k, a1[v], a2[v], a3[v]);
+			const float boost = 1 + b * 5;  // narrow bands let little through
+			for (int i = 0; i < n; i++)
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float y = 0, lp, bp, hp;
+					for (int v = 0; v < 3; v++) {
+						res[v][ch].tick(x[i], a1[v], a2[v], a3[v], lp, bp, hp, k);
+						y += bp * k;
+					}
+					x[i] = x[i] * (1 - mix) + std::tanh(y * boost * 0.7f) * mix;
+				}
+			break;
+		}
 		default: break;
 		}
+	}
+};
+
+// A plucked string (Karplus-Strong): a burst of noise going round a delay line as long as one
+// period, losing a little brightness and level each time.
+struct PluckedString {
+	static constexpr int kSize = 4096;  // down to 12 Hz at 48 kHz
+	std::array<float, kSize> b{};
+	int pos = 0;
+	float last = 0;
+
+	// The read distance for a period of [period] samples with the loop filter [damp] (it delays
+	// low notes by about [damp] samples).
+	static float distance(float period, float damp) { return std::clamp(period - damp, 2.f, static_cast<float>(kSize - 3)); }
+
+	void pluck(float period, float bright, std::minstd_rand& rng)
+	{
+		const int n = std::clamp(static_cast<int>(period) + 3, 4, kSize);
+		std::uniform_real_distribution<float> dist(-1.f, 1.f);
+		float lp = 0, mean = 0, peak = 0.001f;
+		for (int i = 1; i <= n; i++) {
+			lp += (dist(rng) - lp) * bright;
+			b[(pos - i + kSize) % kSize] = lp;
+			mean += lp;
+		}
+		mean /= n;
+		for (int i = 1; i <= n; i++) {
+			float& x = b[(pos - i + kSize) % kSize];
+			x -= mean;
+			peak = std::max(peak, std::fabs(x));
+		}
+		for (int i = 1; i <= n; i++) b[(pos - i + kSize) % kSize] *= 0.9f / peak;
+		last = 0;
+	}
+
+	float tick(float dist, float damp, float keep)
+	{
+		float rp = pos - dist;
+		if (rp < 0) rp += kSize;
+		const int i = static_cast<int>(rp);
+		const float f = rp - i;
+		const float x = b[i % kSize] + (b[(i + 1) % kSize] - b[i % kSize]) * f;
+		const float y = (x * (1 - damp) + last * damp) * keep;
+		last = x;
+		b[pos] = y;
+		pos = (pos + 1) % kSize;
+		return y;
 	}
 };
 
@@ -709,6 +820,8 @@ struct Voice {
 	FilterState filter[2];
 	float noiseLp = 0;
 	float lastAmp = 0;
+	PluckedString string[kOscs][2];
+	bool pluck[kOscs] = {};  // a string to be plucked when the voice next sounds
 };
 
 struct Synth {
@@ -883,6 +996,7 @@ struct Synth {
 		v.pitch = (glide && P(QS_GLIDE) > 0.0005f) ? from : v.target;
 		v.random = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
 		v.msegTime = 0;
+		for (auto& x : v.pluck) x = true;
 		if (!keepPhase) {
 			for (int o = 0; o < kOscs; o++)
 				for (int u = 0; u < kMaxUnison; u++) {
@@ -1082,7 +1196,7 @@ struct Synth {
 		for (int k = 0; k < QS_FX_SLOTS; k++) {
 			const int b = QS_FX + k * QS_FX_STRIDE;
 			auto& f = fx[k];
-			const int type = std::clamp(static_cast<int>(P(b + QS_FX_TYPE)), 0, 7);
+			const int type = std::clamp(static_cast<int>(P(b + QS_FX_TYPE)), 0, kFxTypes);
 			if (type != f.type) {
 				f.type = type;
 				f.reset();
@@ -1151,6 +1265,9 @@ struct Synth {
 			} else {
 				lfo[l] = glfo[l];
 			}
+			// Delay and fade-in, from the start of the note.
+			const float wait = P(QS_LFO_DELAY + l), fade = P(QS_LFO_FADE + l);
+			if (wait > 0.0005f || fade > 0.0005f) lfo[l] *= std::clamp((v.msegTime - wait) / std::max(fade, 0.0005f), 0.f, 1.f);
 		}
 		// Modulation sources.
 		float src[QS_SRC_COUNT] = {};
@@ -1214,6 +1331,7 @@ struct Synth {
 			const float* table0;
 			const float* table1;
 			float morph;
+			float strDist[2], strKeep[2], strDamp;
 		} osc[kOscs];
 		const int dPitch[kOscs] = {QS_DST_OSC1_PITCH, QS_DST_OSC2_PITCH, QS_DST_OSC3_PITCH};
 		const int dLevel[kOscs] = {QS_DST_OSC1_LEVEL, QS_DST_OSC2_LEVEL, QS_DST_OSC3_LEVEL};
@@ -1223,8 +1341,8 @@ struct Synth {
 			auto& s = osc[o];
 			s.on = P(b + QS_OSC_ON) > 0.5f;
 			if (!s.on) continue;
-			s.wave = std::clamp(static_cast<int>(P(b + QS_OSC_WAVE)), 0, 8);
-			s.unison = std::clamp(static_cast<int>(P(b + QS_OSC_UNISON)), 1, kMaxUnison);
+			s.wave = std::clamp(static_cast<int>(P(b + QS_OSC_WAVE)), 0, 9);
+			s.unison = std::clamp(static_cast<int>(P(b + QS_OSC_UNISON)), 1, s.wave == 9 ? 2 : kMaxUnison);
 			const float semis = P(b + QS_OSC_OCT) * 12 + P(b + QS_OSC_SEMI) + P(b + QS_OSC_FINE) / 100 + dst[dPitch[o]] * 24;
 			const float hz = baseHz * std::pow(2.f, semis / 12.f);
 			const float spread = P(b + QS_OSC_SPREAD);
@@ -1248,6 +1366,18 @@ struct Synth {
 				s.morph = pos - f0;
 				s.table0 = tables().at(f0, level);
 				s.table1 = tables().at(f0 + 1, level);
+			}
+			if (s.wave == 9) {
+				s.strDamp = 0.5f - 0.45f * s.shape;
+				const float ring = 0.25f * std::pow(48.f, s.shape);  // seconds to fade by 60 dB: 0.25 .. 12
+				for (int u = 0; u < s.unison; u++) {
+					const float period = 1.f / std::max(s.inc[u], 1e-5f);
+					s.strDist[u] = PluckedString::distance(period, s.strDamp);
+					s.strKeep[u] = std::pow(0.001f, period / (ring * fr));
+					// A harder key plucks a brighter string.
+					if (v.pluck[o]) v.string[o][u].pluck(period, 0.25f + 0.7f * v.velocity, rng);
+				}
+				v.pluck[o] = false;
 			}
 		}
 		const float sub = P(QS_SUB), noise = std::clamp(P(QS_NOISE) + dst[QS_DST_NOISE], 0.f, 1.f);
@@ -1368,6 +1498,7 @@ struct Synth {
 						x = hold;
 						break;
 					}
+					case 9: x = v.string[o][u].tick(s.strDist[u], s.strDamp, s.strKeep[u]); break;
 					default: {
 						// Alias: a saw cut into a few steps (fewer as the shape rises), harsh on purpose.
 						const float steps = 2.f + (1.f - s.shape) * 30.f;

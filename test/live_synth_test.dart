@@ -84,6 +84,11 @@ void main() {
       ..live.lfos[5].sync = 0.25
       ..live.lfos[5].steps = [1, 0, -1, 0.5]
       ..live.rack[1] = LiveFx(type: 4, mix: 0.8, a: 1)
+      ..live.rack[2] = LiveFx(type: 10)
+      ..live.lfos[0].delay = 0.4
+      ..live.lfos[0].fade = 1.5
+      ..live.followTempo = true
+      ..live.mods[15] = LiveMod(source: 2, destination: 1, amount: 0.1)
       ..live.mods[2] = LiveMod(source: LiveMod.sources.indexOf('Macro 4'), destination: LiveMod.destinations.indexOf('Ring mod'), amount: 1);
     final back = SynthPatch.fromJson(p.toJson());
     expect(back.toJson(), p.toJson());
@@ -93,14 +98,23 @@ void main() {
     expect(back.live.lfos[5].steps, [1, 0, -1, 0.5]);
     expect(back.live.rack[1].type, 4);
     expect(back.live.rack.length, 4);
+    expect(back.live.lfos[0].delay, 0.4);
+    expect(back.live.followTempo, isTrue);
+    expect(back.live.mods.length, 16);
+    expect(back.live.mods[15].source, 2);
+    expect(LiveFx.knobs.length, LiveFx.types.length);
 
     final old = SynthPatch.fromJson({'id': 'old', 'name': 'Old', 'oscs': [SynthOsc().toJson(), SynthOsc().toJson()], 'live': {'lfos': [LiveLfo().toJson()]}});
     expect(old.oscs.length, 3);
     expect(old.oscs[2].on, isFalse);
     expect(old.live.lfos.length, 6);
     expect(old.live.f2On, isFalse);
+    expect(old.live.mods.length, 16);
+    expect(old.live.followTempo, isFalse);
+    expect(old.live.lfos[0].delay, 0);
     // Live-only waves are rendered as their nearest wave when not played live.
     expect(SynthWave.alias.offline, SynthWave.square);
+    expect(SynthWave.string.index, 9); // as in native/qssynth
     expect(SynthWave.saw.offline, SynthWave.saw);
   });
 
@@ -149,7 +163,7 @@ void main() {
         ..live.mods[1] = LiveMod(source: LiveMod.sources.indexOf('Macro 1'), destination: LiveMod.destinations.indexOf('Cutoff 2'), amount: 0.5)
         ..live.f2On = true
         ..live.lfos[4].shape = 5
-        ..live.rack[0] = LiveFx(type: 1 + SynthPatch.factoryPatches.indexOf(p) % 7, mix: 0.6)
+        ..live.rack[0] = LiveFx(type: 1 + SynthPatch.factoryPatches.indexOf(p) % 10, mix: 0.6)
         ..sceneMode = SynthPatch.factoryPatches.indexOf(p) % 4);
       p.ensureSceneB();
       i.apply(p); // scene B joins

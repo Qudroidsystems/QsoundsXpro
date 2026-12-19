@@ -236,7 +236,7 @@ int main()
 			}
 	}
 	{  // Every new wave on osc 3 and every filter type on both filters, every routing and shaper.
-		for (int wave = 6; wave <= 8; wave++)
+		for (int wave = 6; wave <= 9; wave++)
 			for (int ft = 0; ft <= 9; ft++)
 				for (int route = 0; route <= 2; route++) {
 					const int s = qs_synth_create(R);
@@ -368,12 +368,12 @@ int main()
 		qs_synth_destroy(m);
 	}
 	{  // Every effect at strong settings stays clean and keeps sound coming.
-		for (int type = 1; type <= 7; type++) {
+		for (int type = 1; type <= 10; type++) {
 			const int s = qs_synth_create(R);
 			qs_synth_param(s, QS_AMP_S, 1);
 			for (int k = 0; k < QS_FX_SLOTS; k++) {
 				const int b = QS_FX + k * QS_FX_STRIDE;
-				qs_synth_param(s, b + QS_FX_TYPE, static_cast<float>(k == 0 ? type : (type + k) % 8));
+				qs_synth_param(s, b + QS_FX_TYPE, static_cast<float>(k == 0 ? type : (type + k) % 11));
 				qs_synth_param(s, b + QS_FX_MIX, 1);
 				qs_synth_param(s, b + QS_FX_A, 0.9f);
 				qs_synth_param(s, b + QS_FX_B, 0.9f);
@@ -419,6 +419,78 @@ int main()
 		render(s, 0.1);
 		const auto b = render(s, 1.0);
 		CHECK(std::fabs(crossings(b) - 1380) < 40, "freq shift crossings %.1f", crossings(b));
+		qs_synth_destroy(s);
+	}
+	{  // Plucked string: in tune from low to high, rings out, and a higher shape rings longer.
+		auto pluck = [](int note, float shape, double wait) {
+			const int s = qs_synth_create(R);
+			qs_synth_param(s, QS_OSC + QS_OSC_WAVE, 9);
+			qs_synth_param(s, QS_OSC + QS_OSC_SHAPE, shape);
+			qs_synth_param(s, QS_AMP_A, 0.001f);
+			qs_synth_param(s, QS_AMP_S, 1);
+			qs_synth_midi(s, 0x90, note, 100);
+			if (wait > 0) render(s, wait);
+			const auto b = render(s, 0.4);
+			CHECK(clean(b), "string note %d not clean", note);
+			qs_synth_destroy(s);
+			return b;
+		};
+		for (int note : {33, 45, 57, 69, 81}) {
+			const auto b = pluck(note, 0.7f, 0.2);
+			// The lag (in samples, with parabolic interpolation) where the sound repeats best.
+			const double want = R / (440 * std::pow(2.0, (note - 69) / 12.0));
+			auto corr = [&](int lag) {
+				double a = 0, e = 0, f = 0;
+				for (int i = 0; i < 8000; i++) {
+					a += b[i * 2] * b[(i + lag) * 2];
+					e += b[i * 2] * b[i * 2];
+					f += b[(i + lag) * 2] * b[(i + lag) * 2];
+				}
+				return a / std::sqrt(e * f + 1e-12);
+			};
+			int best = 0;
+			double top = -1;
+			for (int lag = static_cast<int>(want * 0.9); lag <= static_cast<int>(want * 1.1) + 1; lag++)
+				if (const double c = corr(lag); c > top) top = c, best = lag;
+			const double l = corr(best - 1), r = corr(best + 1);
+			const double at = best + 0.5 * (l - r) / (l - 2 * top + r);
+			const double cents = 1200 * std::log2(want / at);
+			CHECK(top > 0.9, "string note %d does not repeat: %.2f", note, top);
+			CHECK(std::fabs(cents) < 8, "string note %d is %.1f cents off", note, cents);
+		}
+		const double early = rms(pluck(57, 0.3f, 0)), late = rms(pluck(57, 0.3f, 1.5)), longer = rms(pluck(57, 0.9f, 1.5));
+		CHECK(early > 0.01, "string too quiet %.4f", early);
+		CHECK(late < early * 0.3, "string does not ring out: %.4f then %.4f", early, late);
+		CHECK(longer > late * 2, "a longer string does not ring longer: %.4f vs %.4f", longer, late);
+	}
+	{  // LFO delay and fade-in: no vibrato at first, full vibrato later; slot 16 of the matrix works.
+		const int s = sine();
+		qs_synth_param(s, QS_LFO + QS_LFO_SHAPE, 3);
+		qs_synth_param(s, QS_LFO + QS_LFO_RATE, 1);
+		qs_synth_param(s, QS_LFO + QS_LFO_RETRIG, 1);
+		qs_synth_param(s, QS_LFO_DELAY, 1);
+		qs_synth_param(s, QS_LFO_FADE, 0.5f);
+		qs_synth_mod(s, QS_MOD_SLOTS - 1, QS_SRC_LFO1, QS_DST_PITCH, 0.5f);
+		qs_synth_midi(s, 0x90, 57, 100);
+		render(s, 0.1);
+		const double before = crossings(render(s, 0.3));
+		render(s, 1.7);  // 2.1 s in: the square LFO is up, all of it
+		const double after = crossings(render(s, 0.3));
+		CHECK(std::fabs(before - 440) < 8, "lfo not held back: %.1f", before);
+		CHECK(std::fabs(after - 880) < 12, "lfo not faded in: %.1f", after);
+		qs_synth_destroy(s);
+	}
+	{  // Ring modulator: a 440 Hz sine times 1 kHz or so leaves the sum and difference, not 440.
+		const int s = sine();
+		qs_synth_param(s, QS_FX + QS_FX_TYPE, 8);
+		qs_synth_param(s, QS_FX + QS_FX_MIX, 1);
+		qs_synth_param(s, QS_FX + QS_FX_A, static_cast<float>(std::log(50.0) / std::log(250.0)));  // 1 kHz
+		qs_synth_param(s, QS_FX + QS_FX_B, 0);
+		qs_synth_midi(s, 0x90, 69, 100);
+		render(s, 0.1);
+		const auto b = render(s, 1.0);
+		// The product crosses zero wherever either sine does: 2000 + 880 times, less where they meet.
+		CHECK(crossings(b) > 2600 && crossings(b) < 2900, "ring fx crossings %.1f", crossings(b));
 		qs_synth_destroy(s);
 	}
 	{  // Speed: 16 notes × 2 oscillators × 7 unison voices, filter, delay, reverb.

@@ -9,6 +9,7 @@ import '../../audio/keys/keys_service.dart';
 import '../../audio/keys/live_synth.dart';
 import '../../audio/keys/macros.dart';
 import '../../audio/keys/tuning.dart';
+import '../../controllers/player.dart';
 import '../../services/file_chooser.dart';
 import '../pro/panes.dart' show Segmented;
 import '../../audio/keys/synth_patch.dart';
@@ -283,6 +284,8 @@ class _SynthPanelState extends State<SynthPanel> {
               Transform.scale(scale: 0.7, child: Switch(value: l.lfos[i].retrigger, activeThumbColor: Qs.purple, onChanged: (v) => _sedit((p) => p.live.lfos[i].retrigger = v))),
               Text('Start again on each note', style: Qs.small),
             ]),
+            _slider('Delay', sqrt(l.lfos[i].delay / 10), (v) => _sedit((p) => p.live.lfos[i].delay = v < 0.02 ? 0 : v * v * 10), l.lfos[i].delay == 0 ? 'Off' : _secs(l.lfos[i].delay)),
+            _slider('Fade in', sqrt(l.lfos[i].fade / 10), (v) => _sedit((p) => p.live.lfos[i].fade = v < 0.02 ? 0 : v * v * 10), l.lfos[i].fade == 0 ? 'Off' : _secs(l.lfos[i].fade)),
           ]),
         _card(w, 'Effects rack', Icons.graphic_eq, [
           for (var k = 0; k < 4; k++) ...[
@@ -301,7 +304,14 @@ class _SynthPanelState extends State<SynthPanel> {
           Text('Played in order, before the delay and reverb.', style: TextStyle(color: Qs.faint, fontSize: 11)),
         ]),
         _card(w, 'Tempo & macros', Icons.tune, [
-          _slider('Tempo', (l.tempo - 40) / 200, (v) => _sedit((p) => p.live.tempo = (40 + v * 200).roundToDouble()), '${l.tempo.round()} BPM'),
+          Row(children: [
+            Transform.scale(scale: 0.7, child: Switch(value: l.followTempo, activeThumbColor: Qs.purple, onChanged: (v) => _sedit((p) => p.live.followTempo = v))),
+            Expanded(child: Text('Follow the app\'s tempo', style: Qs.small)),
+          ]),
+          if (l.followTempo)
+            Obx(() => _labeled('Tempo', Text('${Player.to.bpm.value.round()} BPM', style: Qs.body)))
+          else
+            _slider('Tempo', (l.tempo - 40) / 200, (v) => _sedit((p) => p.live.tempo = (40 + v * 200).roundToDouble()), '${l.tempo.round()} BPM'),
           const SizedBox(height: 4),
           Obx(() {
             final m = MacroBank.to;
@@ -329,7 +339,8 @@ class _SynthPanelState extends State<SynthPanel> {
               style: TextStyle(color: Qs.faint, fontSize: 11)),
         ]),
         _card(w, 'Mod matrix', Icons.hub_outlined, [
-          for (var k = 0; k < 8; k++)
+          // The slots in use and one or two free ones, so sixteen don't crowd the card.
+          for (var k = 0; k < (l.mods.lastIndexWhere((m) => m.source != 0 || m.destination != 0) + 3).clamp(6, LiveSettings.modSlots); k++)
             Row(children: [
               Expanded(child: _dropdown(LiveMod.sources, l.mods[k].source, (v) => _sedit((p) => p.live.mods[k].source = v))),
               Icon(Icons.arrow_forward, size: 12, color: Qs.faint),

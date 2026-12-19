@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'package:get/get.dart';
 
+import '../../controllers/player.dart';
 import '../../services/crash_log.dart';
 import 'instrument.dart';
 import 'macros.dart';
@@ -102,7 +103,7 @@ const _lfo = 60;
 const _delayTime = 70, _delayFb = 71, _delayMix = 72, _revSize = 73, _revDamp = 74, _revMix = 75;
 const _msegLength = 76, _msegLoop = 77;
 const _osc3 = 80;
-const _lfo3 = 110, _tempo = 126, _macro = 130;
+const _lfo3 = 110, _tempo = 126, _macro = 130, _lfoDelay = 140, _lfoFade = 146;
 const _fx = 160, _fxStride = 8;
 const _ring12 = 90, _ring23 = 91, _sync2 = 92, _sync3 = 93, _fmRoute = 94, _fmDepth = 95;
 const _f2On = 100, _f2Type = 101, _f2Cutoff = 102, _f2Res = 103, _f2KeyTrack = 104, _f2Env = 105;
@@ -122,6 +123,8 @@ class LiveSynthInstrument extends KeysInstrument {
     i.apply(p);
     // Macros are shared by every synth layer and can be turned from a keyboard (MIDI learn).
     i._macros = ever<List<double>>(MacroBank.to.values, (_) => i._sendMacros());
+    // Patches that follow the app's tempo move with it.
+    if (Get.isRegistered<Player>()) i._appTempo = ever<double>(Player.to.bpm, (_) => i._sendTempo());
     return i;
   }
 
@@ -141,7 +144,7 @@ class LiveSynthInstrument extends KeysInstrument {
   String get source => 'synth';
 
   double _layerVolume = 0.8;
-  Worker? _macros;
+  Worker? _macros, _appTempo;
 
   List<_Engine> get _engines => [_a, if (_b != null) _b!];
 
@@ -151,6 +154,16 @@ class LiveSynthInstrument extends KeysInstrument {
       for (var k = 0; k < MacroBank.count; k++) {
         if (!_gone) _lib._param(e.id, _macro + k, m[k]);
       }
+    }
+  }
+
+  /// The tempo a scene's synced LFOs run at: its own, or the app's when it follows that.
+  static double _tempoOf(LiveSettings l) => l.followTempo && Get.isRegistered<Player>() ? Player.to.bpm.value : l.tempo;
+
+  void _sendTempo() {
+    for (final e in _engines) {
+      final l = e.live;
+      if (!_gone && l != null && l.followTempo) _lib._param(e.id, _tempo, _tempoOf(l));
     }
   }
 
@@ -181,6 +194,7 @@ class LiveSynthInstrument extends KeysInstrument {
   /// Sends one scene's sound to the engine [_e].
   void _applyOne(SynthPatch p) {
     final l = p.live;
+    _e.live = l;
     _p(_volume, _layerVolume);
     _p(_poly, l.poly.toDouble());
     _p(_mono, l.mono ? 1 : 0);
@@ -239,13 +253,15 @@ class LiveSynthInstrument extends KeysInstrument {
       _p(_ampA + k, amp[k]);
       _p(_modA + k, mod[k]);
     }
-    _p(_tempo, l.tempo);
+    _p(_tempo, _tempoOf(l));
     for (var k = 0; k < 6; k++) {
       final lfo = l.lfos[k], b = k < 2 ? _lfo + k * 4 : _lfo3 + (k - 2) * 4;
       _p(b, lfo.shape.toDouble());
       _p(b + 1, lfo.rate);
       _p(b + 2, lfo.retrigger ? 1 : 0);
       _p(b + 3, lfo.sync);
+      _p(_lfoDelay + k, lfo.delay);
+      _p(_lfoFade + k, lfo.fade);
       final key = lfo.steps.join(',');
       if (key != _e.stepsKeys[k] && _lib._steps != null && lfo.steps.isNotEmpty) {
         _e.stepsKeys[k] = key;
@@ -257,7 +273,7 @@ class LiveSynthInstrument extends KeysInstrument {
         malloc.free(buf);
       }
     }
-    for (var k = 0; k < 8; k++) {
+    for (var k = 0; k < LiveSettings.modSlots; k++) {
       final m = l.mods[k];
       _lib._mod(_e.id, k, m.source, m.destination, m.amount);
     }
@@ -369,6 +385,7 @@ class LiveSynthInstrument extends KeysInstrument {
   Future<void> dispose() async {
     if (_gone) return;
     _macros?.dispose();
+    _appTempo?.dispose();
     allNotesOff();
     await Future<void>.delayed(const Duration(milliseconds: 60));
     _gone = true;
@@ -387,6 +404,7 @@ class _Engine {
   _Engine(this.id);
 
   final int id;
+  LiveSettings? live;
   String? tuningKey, msegKey;
   final stepsKeys = List<String?>.filled(6, null);
 }

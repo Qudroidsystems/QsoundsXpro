@@ -1,0 +1,997 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_soloud/flutter_soloud.dart';
+import 'package:get/get.dart';
+import 'package:get_storage/get_storage.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
+
+import '../audio/keys/keys_fx.dart';
+import '../audio/multitrack/ms_dsp.dart';
+import '../audio/multitrack/ms_model.dart';
+import '../audio/music_player.dart';
+import '../audio/pattern.dart';
+import '../audio/recorder.dart';
+import '../audio/sample_player.dart';
+import '../audio/stem_player.dart';
+import '../audio/wav.dart';
+import '../audio/wav_reader.dart';
+import '../services/crash_log.dart';
+import 'player.dart';
+
+/// The Record Studio: a multitrack recorder. Arm a track, record over the others with a click and
+/// a count-in, keep every take, move and trim clips, mix with effects and export a WAV.
+///
+/// Every track is mixed in Dart (see [MsDsp]) and played as its own SoLoud voice, all started
+/// together in a voice group, so volume, pan, mute and solo change live while playing.
+class RecordStudio extends GetxService {
+  static RecordStudio get to => Get.find();
+
+  static const rate = MsProject.rate;
+
+  final _box = GetStorage();
+  final AudioRecorder _rec = AudioRecorder();
+  final SoLoud _sl = SoLoud.instance;
+
+  late MsProject p;
+
+  /// Bumped on every change: the screen redraws from it.
+  final RxInt version = 0.obs;
+
+  /// The saved songs: id and name.
+  final RxList<(String, String)> songs = <(String, String)>[].obs;
+
+  final RxnString selectedTrack = RxnString();
+  final RxnString selectedClip = RxnString();
+  final RxnString armed = RxnString();
+
+  final RxBool playing = false.obs;
+  final RxBool recording = false.obs;
+
+  /// True while tracks are being mixed before playing or exporting.
+  final RxBool busy = false.obs;
+
+  /// The playhead on the timeline (samples). Negative during the count-in.
+  final RxInt playhead = 0.obs;
+
+  /// Input level 0–1 while recording.
+  final RxDouble level = 0.0.obs;
+
+  /// Where the take being recorded started, and the outline of it so far (one value per 50 ms).
+  final RxInt recFrom = 0.obs;
+  final RxList<double> livePeaks = <double>[].obs;
+
+  final RxList<InputDevice> inputs = <InputDevice>[].obs;
+  final Rxn<InputDevice> input = Rxn<InputDevice>();
+
+  /// Decoded takes and their outlines (one peak per [peakEvery] samples).
+  final Map<String, Float32List> _audio = {};
+  final Map<String, Float32List> peaks = {};
+  static const peakEvery = 256;
+
+  /// Each track's mixed audio, with the key it was made from.
+  final Map<String, (String, Float32List)> _mixed = {};
+
+  final List<String> _undo = [];
+  final List<String> _redo = [];
+
+  // Playback
+  final List<(String, SoundHandle)> _voices = [];
+  final List<AudioSource> _sources = [];
+  SoundHandle? _group;
+  Timer? _tick;
+  Timer? _restart;
+  final Stopwatch _clock = Stopwatch();
+  int _playFrom = 0;
+  int _countIn = 0;
+  int _playEnd = 0;
+
+  /// Bumped whenever playing starts or stops: a start still being prepared sees it and gives up.
+  int _playRun = 0;
+  bool _preparing = false;
+
+  // Recording
+  DateTime _recWall = DateTime.now();
+  DateTime? _playWall; // null until the song rolls
+  bool _startingRec = false;
+
+  /// The track being recorded on: it can't be disarmed or deleted until the take is in.
+  String? _recTrack;
+  String? _recPath;
+  StreamSubscription? _amp;
+
+  bool get canUndo => _undo.isNotEmpty;
+  bool get canRedo => _redo.isNotEmpty;
+
+  MsTrack? track(String? id) => id == null ? null : p.tracks.where((t) => t.id == id).firstOrNull;
+
+  (MsTrack, MsClip)? clip(String? id) {
+    if (id == null) return null;
+    for (final t in p.tracks) {
+      for (final c in t.clips) {
+        if (c.id == id) return (t, c);
+      }
+    }
+    return null;
+  }
+
+  Future<RecordStudio> start() async {
+    final list = _box.read<List>('rs_songs') ?? const [];
+    songs.assignAll([for (final j in list) if (j is Map) ('${j['id']}', '${j['name']}')]);
+    final cur = _box.read<String>('rs_current');
+    final saved = cur == null ? null : _box.read<Map>('rs_song_$cur');
+    p = saved != null ? MsProject.fromJson(saved) : _blank('My song');
+    if (saved == null) _save();
+    _afterOpen();
+    unawaited(refreshInputs());
+    return this;
+  }
+
+  MsProject _blank(String name) {
+    final s = MsProject(id: DrumPattern.newId(), name: name, bpm: 100);
+    for (var i = 0; i < 2; i++) {
+      s.tracks.add(MsTrack(id: DrumPattern.newId(), name: 'Track ${i + 1}', color: i));
+    }
+    return s;
+  }
+
+  void _afterOpen() {
+    _undo.clear();
+    _redo.clear();
+    _mixed.clear();
+    selectedClip.value = null;
+    selectedTrack.value = p.tracks.firstOrNull?.id;
+    armed.value = p.tracks.firstOrNull?.id;
+    playhead.value = 0;
+    version.value++;
+    unawaited(_loadTakes());
+  }
+
+  Future<void> _loadTakes() async {
+    for (final t in p.takes) {
+      await _audioOf(t);
+    }
+    version.value++;
+  }
+
+  Future<Float32List?> _audioOf(MsTake t) async {
+    final have = _audio[t.id];
+    if (have != null) return have;
+    final f = File(t.path);
+    if (!f.existsSync()) return null;
+    try {
+      final bytes = await f.readAsBytes();
+      final info = WavReader.info(bytes);
+      var mono = WavReader.mono(bytes) ?? Float32List(0);
+      if (info != null && info.sampleRate != rate) mono = WavReader.resample(mono, info.sampleRate, rate);
+      _audio[t.id] = mono;
+      peaks[t.id] = MsDsp.peaks(mono, per: peakEvery);
+      return mono;
+    } catch (e, s) {
+      CrashLog.error(e, s, where: 'record studio take');
+      return null;
+    }
+  }
+
+  Future<Directory> _dir() async {
+    final d = Directory('${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}record_studio${Platform.pathSeparator}${p.id}');
+    await d.create(recursive: true);
+    return d;
+  }
+
+  void _save() {
+    _box.write('rs_song_${p.id}', p.toJson());
+    _box.write('rs_current', p.id);
+    final i = songs.indexWhere((s) => s.$1 == p.id);
+    if (i < 0) {
+      songs.insert(0, (p.id, p.name));
+    } else if (songs[i].$2 != p.name) {
+      songs[i] = (p.id, p.name);
+    }
+    _box.write('rs_songs', [for (final s in songs) {'id': s.$1, 'name': s.$2}]);
+  }
+
+  // ------------------------------------------------------------------ changes and undo
+
+  /// Makes a change that can be undone.
+  void edit(void Function() change) {
+    _undo.add(jsonEncode(p.toJson()));
+    if (_undo.length > 60) _undo.removeAt(0);
+    _redo.clear();
+    change();
+    _changed();
+  }
+
+  /// Starts a drag (move, trim): one undo step for the whole gesture; see [dragging] and [endDrag].
+  void beginDrag() {
+    _undo.add(jsonEncode(p.toJson()));
+    if (_undo.length > 60) _undo.removeAt(0);
+    _redo.clear();
+  }
+
+  void dragging() => version.value++;
+
+  void endDrag() => _changed();
+
+  void _changed({bool remix = true}) {
+    _save();
+    version.value++;
+    if (remix && playing.value && !recording.value) {
+      _restart?.cancel();
+      _restart = Timer(const Duration(milliseconds: 250), () => play(from: playhead.value));
+    }
+  }
+
+  void undo() {
+    if (_undo.isEmpty || recording.value) return;
+    _redo.add(jsonEncode(p.toJson()));
+    p = MsProject.fromJson(jsonDecode(_undo.removeLast()) as Map);
+    _fixSelection();
+    _changed();
+  }
+
+  void redo() {
+    if (_redo.isEmpty || recording.value) return;
+    _undo.add(jsonEncode(p.toJson()));
+    p = MsProject.fromJson(jsonDecode(_redo.removeLast()) as Map);
+    _fixSelection();
+    _changed();
+  }
+
+  void _fixSelection() {
+    if (track(selectedTrack.value) == null) selectedTrack.value = p.tracks.firstOrNull?.id;
+    if (track(armed.value) == null) armed.value = null;
+    if (clip(selectedClip.value) == null) selectedClip.value = null;
+  }
+
+  // ------------------------------------------------------------------ songs
+
+  Future<void> newSong(String name) async {
+    await stop();
+    p = _blank(name.trim().isEmpty ? 'Song ${songs.length + 1}' : name.trim());
+    _save();
+    _afterOpen();
+  }
+
+  Future<void> openSong(String id) async {
+    if (id == p.id) return;
+    final j = _box.read<Map>('rs_song_$id');
+    if (j == null) return;
+    await stop();
+    p = MsProject.fromJson(j);
+    _save();
+    _afterOpen();
+  }
+
+  void renameSong(String name) {
+    if (name.trim().isEmpty) return;
+    p.name = name.trim();
+    _changed(remix: false);
+  }
+
+  /// Deletes the song now open, its recordings too, and opens another (or a new one).
+  Future<void> deleteSong() async {
+    await stop();
+    final id = p.id;
+    try {
+      final d = await _dir();
+      if (d.existsSync()) await d.delete(recursive: true);
+    } catch (_) {}
+    _box.remove('rs_song_$id');
+    songs.removeWhere((s) => s.$1 == id);
+    _box.write('rs_songs', [for (final s in songs) {'id': s.$1, 'name': s.$2}]);
+    for (final t in p.takes) {
+      _audio.remove(t.id);
+      peaks.remove(t.id);
+    }
+    final next = songs.firstOrNull;
+    final j = next == null ? null : _box.read<Map>('rs_song_${next.$1}');
+    p = j != null ? MsProject.fromJson(j) : _blank('My song');
+    _save();
+    _afterOpen();
+  }
+
+  void setBpm(double v) => edit(() => p.bpm = v.clamp(30, 300).roundToDouble());
+
+  void setBeatsPerBar(int v) => edit(() => p.beatsPerBar = v.clamp(1, 12));
+
+  void setClick(bool on) {
+    p.click = on;
+    _changed();
+  }
+
+  void setClickVolume(double v) {
+    p.clickVolume = v.clamp(0, 1);
+    _changed(remix: false);
+  }
+
+  void setCountIn(int bars) {
+    p.countInBars = bars.clamp(0, 4);
+    _changed(remix: false);
+  }
+
+  void setSnap(bool on) {
+    p.snap = on;
+    _changed(remix: false);
+  }
+
+  void setLatency(double ms) {
+    p.latencyMs = ms.clamp(-500, 500).roundToDouble();
+    _changed(remix: false);
+  }
+
+  void setMaster(double v) {
+    p.master = v.clamp(0, 1.5);
+    _applyMix();
+    _changed(remix: false);
+  }
+
+  // ------------------------------------------------------------------ tracks
+
+  void addTrack() {
+    if (p.tracks.length >= MsProject.maxTracks) return;
+    final used = {for (final t in p.tracks) t.color};
+    final color = List.generate(8, (i) => i).firstWhere((c) => !used.contains(c), orElse: () => p.tracks.length % 8);
+    final t = MsTrack(id: DrumPattern.newId(), name: 'Track ${p.tracks.length + 1}', color: color);
+    edit(() => p.tracks.add(t));
+    selectedTrack.value = t.id;
+  }
+
+  void removeTrack(String id) {
+    if (id == _recTrack) return;
+    edit(() => p.tracks.removeWhere((t) => t.id == id));
+    _mixed.remove(id);
+    _fixSelection();
+  }
+
+  void renameTrack(String id, String name) {
+    final t = track(id);
+    if (t == null || name.trim().isEmpty) return;
+    edit(() => t.name = name.trim());
+  }
+
+  void moveTrack(String id, int by) {
+    final i = p.tracks.indexWhere((t) => t.id == id);
+    final j = i + by;
+    if (i < 0 || j < 0 || j >= p.tracks.length) return;
+    edit(() => p.tracks.insert(j, p.tracks.removeAt(i)));
+  }
+
+  void arm(String id) {
+    if (_recTrack != null) return;
+    armed.value = armed.value == id ? null : id;
+  }
+
+  void selectTrack(String id) => selectedTrack.value = id;
+
+  void setVolume(String id, double v) {
+    track(id)?.volume = v.clamp(0, 1.5);
+    _applyMix();
+    _changed(remix: false);
+  }
+
+  void setPan(String id, double v) {
+    track(id)?.pan = v.clamp(-1, 1);
+    _applyMix();
+    _changed(remix: false);
+  }
+
+  void toggleMute(String id) {
+    final t = track(id);
+    if (t == null) return;
+    t.mute = !t.mute;
+    _applyMix();
+    _changed(remix: false);
+  }
+
+  void toggleSolo(String id) {
+    final t = track(id);
+    if (t == null) return;
+    t.solo = !t.solo;
+    _applyMix();
+    _changed(remix: false);
+  }
+
+  void setFx(String id, KeysFx fx) {
+    final t = track(id);
+    if (t == null) return;
+    edit(() => t.fx = fx.copy());
+  }
+
+  double effectiveVolume(MsTrack t) {
+    final anySolo = p.tracks.any((x) => x.solo);
+    if (t.mute || (anySolo && !t.solo)) return 0;
+    return t.volume * p.master;
+  }
+
+  // ------------------------------------------------------------------ clips
+
+  void selectClip(String? id) {
+    selectedClip.value = id;
+    final c = clip(id);
+    if (c != null) selectedTrack.value = c.$1.id;
+  }
+
+  /// [at] moved to the nearest beat when snapping is on.
+  int snap(int at) {
+    if (!p.snap) return at;
+    final b = p.samplesPerBeat;
+    return (at / b).round() * b;
+  }
+
+  /// Moves a clip (during a drag) to [start], and to another track if [toTrack] is given.
+  void moveClip(String id, int start, {String? toTrack}) {
+    final tc = clip(id);
+    if (tc == null) return;
+    final (t, c) = tc;
+    final delta = max(0, start) - c.start;
+    c.start += delta;
+    for (final a in c.alts) {
+      a.start += delta;
+    }
+    if (toTrack != null && toTrack != t.id) {
+      final dest = track(toTrack);
+      if (dest != null) {
+        t.clips.remove(c);
+        dest.clips.add(c);
+        selectedTrack.value = dest.id;
+      }
+    }
+    dragging();
+  }
+
+  /// Moves the clip's left edge to [at] (the audio stays where it is).
+  void trimStart(String id, int at) {
+    final tc = clip(id);
+    if (tc == null) return;
+    final c = tc.$2;
+    final take = p.take(c.takeId);
+    final minAt = c.start - c.offset; // can't go before the take's first sample
+    final maxAt = c.end - rate ~/ 50;
+    if (maxAt < max(0, minAt)) return;
+    final a = at.clamp(max(0, minAt), maxAt).toInt();
+    final d = a - c.start;
+    c.start = a;
+    c.offset += d;
+    c.length -= d;
+    if (take != null) c.length = min(c.length, take.length - c.offset);
+    dragging();
+  }
+
+  /// Moves the clip's right edge to [at].
+  void trimEnd(String id, int at) {
+    final tc = clip(id);
+    if (tc == null) return;
+    final c = tc.$2;
+    final take = p.take(c.takeId);
+    final maxLen = take == null ? c.length : take.length - c.offset;
+    c.length = (at - c.start).clamp(rate ~/ 50, max(rate ~/ 50, maxLen));
+    dragging();
+  }
+
+  /// Cuts the clip in two at the playhead.
+  void splitAtPlayhead() {
+    final tc = clip(selectedClip.value);
+    if (tc == null) return;
+    final (t, c) = tc;
+    final at = playhead.value;
+    if (at <= c.start + 64 || at >= c.end - 64) return;
+    edit(() {
+      final right = c.copy(id: DrumPattern.newId())
+        ..alts.clear()
+        ..start = at
+        ..offset = c.offset + (at - c.start)
+        ..length = c.end - at
+        ..fadeIn = 64;
+      c.length = at - c.start;
+      c.fadeOut = 64;
+      t.clips.insert(t.clips.indexOf(c) + 1, right);
+    });
+  }
+
+  void duplicateClip() {
+    final tc = clip(selectedClip.value);
+    if (tc == null) return;
+    final (t, c) = tc;
+    final d = c.copy(id: DrumPattern.newId())
+      ..alts.clear()
+      ..start = c.end;
+    edit(() => t.clips.add(d));
+    selectedClip.value = d.id;
+  }
+
+  void deleteClip() {
+    final tc = clip(selectedClip.value);
+    if (tc == null) return;
+    edit(() => tc.$1.clips.remove(tc.$2));
+    selectedClip.value = null;
+  }
+
+  void setClipGain(double g) {
+    final tc = clip(selectedClip.value);
+    if (tc == null) return;
+    edit(() => tc.$2.gain = g.clamp(0, 4));
+  }
+
+  /// Fades in or out over [seconds] (0 = none).
+  void setFade({required bool fadeIn, required double seconds}) {
+    final tc = clip(selectedClip.value);
+    if (tc == null) return;
+    final c = tc.$2;
+    final n = (seconds * rate).round().clamp(0, c.length ~/ 2);
+    edit(() => fadeIn ? c.fadeIn = n : c.fadeOut = n);
+  }
+
+  /// Puts take [i] of the clip's other takes in its place.
+  void useAlt(int i) {
+    final tc = clip(selectedClip.value);
+    if (tc == null || i < 0 || i >= tc.$2.alts.length) return;
+    final (t, c) = tc;
+    edit(() {
+      final alt = c.alts.removeAt(i);
+      final rest = [...c.alts];
+      c.alts.clear();
+      alt.alts
+        ..clear()
+        ..addAll([c, ...rest]);
+      t.clips[t.clips.indexOf(c)] = alt;
+      selectedClip.value = alt.id;
+    });
+  }
+
+  String takeName(MsClip c) => p.take(c.takeId)?.name ?? 'Take';
+
+  /// The clip's audio (gain and fades applied), e.g. to open in the Recorder's editor.
+  Future<Float32List?> clipAudio(String id) async {
+    final tc = clip(id);
+    if (tc == null) return null;
+    final c = tc.$2;
+    final take = p.take(c.takeId);
+    if (take == null) return null;
+    final a = await _audioOf(take);
+    if (a == null) return null;
+    final one = c.copy()..start = 0;
+    return MsDsp.layClips([one], {c.takeId: a}, c.length);
+  }
+
+  /// Opens the selected clip in the Recorder (cut, fade, Flex, timing check...).
+  Future<bool> openInEditor() async {
+    final tc = clip(selectedClip.value);
+    if (tc == null) return false;
+    final a = await clipAudio(tc.$2.id);
+    if (a == null) return false;
+    await stop();
+    await RecorderService.to.addTake(a, '${p.name} · ${tc.$1.name}', bpm: p.bpm);
+    return true;
+  }
+
+  /// Places [c] on [t]: what it covers of the clips there becomes its other takes (punch-in).
+  void _place(MsTrack t, MsClip c) {
+    for (final o in List.of(t.clips)) {
+      if (o.end <= c.start || o.start >= c.end) continue;
+      t.clips.remove(o);
+      if (o.start < c.start) {
+        t.clips.add(o.copy(id: DrumPattern.newId())
+          ..alts.clear()
+          ..length = c.start - o.start
+          ..fadeOut = 64);
+      }
+      if (o.end > c.end) {
+        final cut = c.end - o.start;
+        t.clips.add(o.copy(id: DrumPattern.newId())
+          ..alts.clear()
+          ..start = c.end
+          ..offset = o.offset + cut
+          ..length = o.end - c.end
+          ..fadeIn = 64);
+      }
+      final a = max(o.start, c.start), b = min(o.end, c.end);
+      c.alts.add(o.copy(id: DrumPattern.newId())
+        ..alts.clear()
+        ..start = a
+        ..offset = o.offset + (a - o.start)
+        ..length = b - a);
+      // Takes the covered clip itself had stay available too.
+      for (final x in o.alts) {
+        if (x.end > c.start && x.start < c.end) c.alts.add(x.copy()..alts.clear());
+      }
+    }
+    t.clips.add(c);
+    t.clips.sort((a, b) => a.start.compareTo(b.start));
+  }
+
+  // ------------------------------------------------------------------ importing
+
+  /// Adds an audio file as a clip at the playhead on the selected track (WAV read directly;
+  /// other formats decoded by the audio engine).
+  Future<void> importFile(String path) async {
+    var t = track(selectedTrack.value);
+    if (t == null) {
+      addTrack();
+      t = track(selectedTrack.value);
+      if (t == null) return;
+    }
+    Float32List mono;
+    if (path.toLowerCase().endsWith('.wav')) {
+      final bytes = await File(path).readAsBytes();
+      final info = WavReader.info(bytes);
+      mono = WavReader.mono(bytes) ?? Float32List(0);
+      if (info != null && info.sampleRate != rate) mono = WavReader.resample(mono, info.sampleRate, rate);
+    } else {
+      final src = await _sl.loadFile(path);
+      final len = _sl.getLength(src);
+      await _sl.disposeSource(src);
+      mono = await _sl.readSamplesFromFile(path, (len.inMicroseconds * rate / 1e6).round());
+    }
+    if (mono.isEmpty) throw 'That file has no audio this app can read.';
+    final name = path.split(RegExp(r'[\\/]')).last.replaceAll(RegExp(r'\.[^.]+$'), '');
+    final take = await _keep(mono, name);
+    final c = MsClip(id: DrumPattern.newId(), takeId: take.id, start: max(0, playhead.value), offset: 0, length: mono.length);
+    final dest = t;
+    edit(() {
+      p.takes.add(take);
+      _place(dest, c);
+    });
+    selectedClip.value = c.id;
+  }
+
+  Future<MsTake> _keep(Float32List mono, String name) async {
+    final id = DrumPattern.newId();
+    final path = '${(await _dir()).path}${Platform.pathSeparator}$id.wav';
+    await File(path).writeAsBytes(Wav.encode(mono, rate, channels: 1));
+    _audio[id] = mono;
+    peaks[id] = MsDsp.peaks(mono, per: peakEvery);
+    return MsTake(id: id, name: name, path: path, length: mono.length);
+  }
+
+  // ------------------------------------------------------------------ mixing
+
+  String _keyOf(MsTrack t) => jsonEncode([for (final c in t.clips) c.toJson()..remove('alts')]) + jsonEncode(t.fx.toJson());
+
+  /// Each track's audio with its effects, mixed again only where something changed.
+  Future<Map<String, Float32List>> _mixTracks() async {
+    final out = <String, Float32List>{};
+    for (final t in List.of(p.tracks)) {
+      if (t.clips.isEmpty) continue;
+      final key = _keyOf(t);
+      final have = _mixed[t.id];
+      if (have != null && have.$1 == key) {
+        out[t.id] = have.$2;
+        continue;
+      }
+      final audio = <String, Float32List>{};
+      for (final c in t.clips) {
+        final take = p.take(c.takeId);
+        final a = take == null ? null : await _audioOf(take);
+        if (a != null) audio[c.takeId] = a;
+      }
+      var len = 0;
+      for (final c in t.clips) {
+        len = max(len, c.end);
+      }
+      final clips = [for (final c in t.clips) c.toJson()..remove('alts')];
+      final done = await compute(MsDsp.renderTrackJob, (clips, audio, t.fx.toJson(), len));
+      _mixed[t.id] = (key, done);
+      out[t.id] = done;
+    }
+    return out;
+  }
+
+  /// The whole song as a stereo WAV (click left out).
+  Future<Uint8List?> exportMix() async {
+    busy.value = true;
+    try {
+      final mixed = await _mixTracks();
+      final bufs = <Float32List>[], vols = <double>[], pans = <double>[];
+      for (final t in p.tracks) {
+        final m = mixed[t.id];
+        final v = effectiveVolume(t);
+        if (m == null || v <= 0) continue;
+        bufs.add(m);
+        vols.add(v / max(0.0001, p.master));
+        pans.add(t.pan);
+      }
+      if (bufs.isEmpty) return null;
+      final lr = await compute(MsDsp.mixJob, (bufs, vols, pans, p.master));
+      return MsDsp.wavStereo(lr);
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ transport
+
+  void seek(int at) {
+    final to = max(0, at);
+    if (playing.value && !recording.value) {
+      play(from: to);
+    } else {
+      playhead.value = to;
+    }
+  }
+
+  Future<void> togglePlay() async {
+    if (recording.value) return stopRecording();
+    if (_preparing) return stop();
+    if (playing.value) {
+      final at = _playFrom;
+      await stop();
+      playhead.value = at; // back to where play started
+      return;
+    }
+    await play();
+  }
+
+  /// Plays every track from [from] (the playhead), with the click; [countIn] adds the count-in.
+  Future<void> play({int? from, bool countIn = false}) async {
+    _restart?.cancel();
+    final stopping = _stopVoices();
+    final run = _playRun;
+    await stopping;
+    if (run != _playRun) return;
+    final start = max(0, from ?? playhead.value);
+    // Kept apart until the song rolls: another start or a stop meanwhile leaves them to us.
+    final voices = <(String, SoundHandle)>[];
+    final sources = <AudioSource>[];
+    Future<bool> overtaken() async {
+      if (run == _playRun) return false;
+      await _drop(voices, sources);
+      return true;
+    }
+
+    _preparing = true;
+    busy.value = true;
+    try {
+      await _quietOthers();
+      final mixed = await _mixTracks();
+      if (await overtaken()) return;
+      _countIn = countIn ? p.samplesPerBar * p.countInBars : 0;
+      _playFrom = start;
+      var end = 0;
+      for (final m in mixed.values) {
+        end = max(end, m.length);
+      }
+      _playEnd = end;
+      final handles = <SoundHandle>[];
+      // The click loops one bar (with the count-in once before it).
+      final bar = p.samplesPerBar;
+      final click = MsDsp.click(bpm: p.bpm, beatsPerBar: p.beatsPerBar, from: start, length: bar, countInBars: countIn ? p.countInBars : 0, volume: p.clickVolume, clickOn: p.click);
+      final cs = await _sl.loadMem('rs_click_${DateTime.now().microsecondsSinceEpoch}.wav', Wav.encode(click, rate, channels: 1));
+      sources.add(cs);
+      final ch = await _sl.play(cs, paused: true, looping: true, loopingStartAt: Duration(microseconds: (_countIn * 1e6 / rate).round()));
+      voices.add(('click', ch));
+      handles.add(ch);
+      for (final t in p.tracks) {
+        final m = mixed[t.id];
+        if (m == null || m.length <= start) continue;
+        final buf = Float32List(_countIn + m.length - start)..setRange(_countIn, _countIn + m.length - start, m, start);
+        final src = await _sl.loadMem('rs_${t.id}_${DateTime.now().microsecondsSinceEpoch}.wav', Wav.encode(buf, rate, channels: 1));
+        sources.add(src);
+        if (await overtaken()) return;
+        final h = await _sl.play(src, paused: true, volume: effectiveVolume(t), pan: t.pan);
+        voices.add((t.id, h));
+        handles.add(h);
+      }
+      if (await overtaken()) return;
+      _voices.addAll(voices);
+      _sources.addAll(sources);
+      final g = _sl.createVoiceGroup();
+      _sl.addVoicesToGroup(g, handles);
+      _group = g;
+      _sl.setPause(g, false);
+      _playWall = DateTime.now();
+      _clock
+        ..reset()
+        ..start();
+      playing.value = true;
+      playhead.value = start - _countIn;
+      _tick?.cancel();
+      _tick = Timer.periodic(const Duration(milliseconds: 30), (_) => _onTick());
+    } catch (e, s) {
+      if (run != _playRun) {
+        await _drop(voices, sources);
+        return;
+      }
+      CrashLog.error(e, s, where: 'record studio play');
+      if (_voices.isEmpty) await _drop(voices, sources);
+      await _stopVoices();
+      rethrow;
+    } finally {
+      if (run == _playRun) {
+        _preparing = false;
+        busy.value = false;
+      }
+    }
+  }
+
+  void _onTick() {
+    final at = _playFrom - _countIn + (_clock.elapsedMicroseconds * rate / 1e6).round();
+    playhead.value = at;
+    if (!recording.value && at > _playEnd + rate ~/ 2) {
+      final back = _playFrom;
+      stop().then((_) => playhead.value = back);
+    }
+  }
+
+  void _applyMix() {
+    for (final (id, h) in _voices) {
+      if (id == 'click') continue;
+      final t = track(id);
+      if (t == null) continue;
+      try {
+        _sl.setVolume(h, effectiveVolume(t));
+        _sl.setPan(h, t.pan);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _stopVoices() async {
+    _playRun++;
+    if (_preparing) {
+      _preparing = false;
+      busy.value = false;
+    }
+    _tick?.cancel();
+    _clock.stop();
+    final g = _group;
+    _group = null;
+    playing.value = false;
+    final voices = [..._voices], sources = [..._sources];
+    _voices.clear();
+    _sources.clear();
+    await _drop(voices, sources);
+    if (g != null) {
+      try {
+        _sl.destroyVoiceGroup(g);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _drop(List<(String, SoundHandle)> voices, List<AudioSource> sources) async {
+    for (final (_, h) in voices) {
+      try {
+        await _sl.stop(h);
+      } catch (_) {}
+    }
+    for (final s in sources) {
+      try {
+        await _sl.disposeSource(s);
+      } catch (_) {}
+    }
+  }
+
+  /// Stops whatever else the app is playing, so it isn't heard over the song or recorded into it.
+  Future<void> _quietOthers() async {
+    if (Get.isRegistered<Player>() && Player.to.isPlaying) await Player.to.stop();
+    if (Get.isRegistered<StemPlayer>() && StemPlayer.to.playing.value) await StemPlayer.to.pause();
+    if (Get.isRegistered<SamplePlayer>() && SamplePlayer.to.playing.value) await SamplePlayer.to.stop();
+    if (Get.isRegistered<RecorderService>() && RecorderService.to.playing.value) await RecorderService.to.stopPlayback();
+    if (Get.isRegistered<MusicPlayer>() && MusicPlayer.to.playing.value) await MusicPlayer.to.pause();
+  }
+
+  Future<void> stop() async {
+    _restart?.cancel();
+    if (recording.value) {
+      await stopRecording();
+      return;
+    }
+    await _stopVoices();
+    if (playhead.value < 0) playhead.value = 0;
+  }
+
+  // ------------------------------------------------------------------ recording
+
+  Future<void> refreshInputs() async {
+    try {
+      final list = await _rec.listInputDevices();
+      inputs.assignAll(list);
+      if (input.value != null && !list.any((d) => d.id == input.value!.id)) input.value = null;
+    } catch (_) {}
+  }
+
+  /// Records onto the armed track (or the selected one) from the playhead, over the others.
+  Future<void> record() async {
+    if (recording.value) return stopRecording();
+    if (_startingRec) return;
+    _startingRec = true;
+    try {
+      await _record();
+    } finally {
+      _startingRec = false;
+    }
+  }
+
+  Future<void> _record() async {
+    var t = track(armed.value) ?? track(selectedTrack.value);
+    if (t == null) {
+      addTrack();
+      t = track(selectedTrack.value);
+      if (t == null) return;
+    }
+    armed.value = t.id;
+    await _stopVoices();
+    await _quietOthers();
+    if (!await _rec.hasPermission()) throw 'Microphone access is needed to record. Allow it in the system settings.';
+    _recPath = '${(await _dir()).path}${Platform.pathSeparator}${DrumPattern.newId()}.wav';
+    final from = max(0, playhead.value);
+    await _rec.start(
+      RecordConfig(encoder: AudioEncoder.wav, sampleRate: rate, numChannels: 1, device: input.value, autoGain: false, echoCancel: false, noiseSuppress: false),
+      path: _recPath!,
+    );
+    _recWall = DateTime.now();
+    _playWall = null;
+    _recTrack = t.id;
+    recFrom.value = from;
+    livePeaks.clear();
+    recording.value = true;
+    _amp = _rec.onAmplitudeChanged(const Duration(milliseconds: 50)).listen((a) {
+      final v = ((a.current + 60) / 60).clamp(0.0, 1.0);
+      level.value = v;
+      if (playhead.value >= recFrom.value) livePeaks.add(v);
+    });
+    try {
+      await play(from: from, countIn: p.countInBars > 0);
+    } catch (e) {
+      await _rec.stop();
+      await _amp?.cancel();
+      recording.value = false;
+      _recTrack = null;
+      rethrow;
+    }
+  }
+
+  Future<void> stopRecording() async {
+    if (!recording.value) return;
+    final path = await _rec.stop() ?? _recPath;
+    await _amp?.cancel();
+    recording.value = false;
+    level.value = 0;
+    final from = recFrom.value;
+    final trackId = _recTrack, rolled = _playWall;
+    _recTrack = null;
+    await _stopVoices();
+    playhead.value = from;
+    final t = track(trackId);
+    if (rolled == null) return; // stopped before the song started: nothing was played yet
+    if (path == null || t == null || !File(path).existsSync()) return;
+    try {
+      final bytes = await File(path).readAsBytes();
+      final info = WavReader.info(bytes);
+      var mono = WavReader.mono(bytes) ?? Float32List(0);
+      if (info != null && info.sampleRate != rate) mono = WavReader.resample(mono, info.sampleRate, rate);
+      // The file starts when the recorder did; the song (after the count-in) a little later.
+      final lead = (rolled.difference(_recWall).inMicroseconds * rate / 1e6).round() + _countIn + (p.latencyMs * rate / 1000).round();
+      final k0 = max(0, lead);
+      if (mono.length - k0 < rate ~/ 10) return; // stopped during the count-in
+      final n = t.clips.length + 1;
+      final takeName = '${t.name} take ${p.takes.where((x) => x.name.startsWith(t.name)).length + 1}';
+      final id = DrumPattern.newId();
+      await File(path).rename('${(await _dir()).path}${Platform.pathSeparator}$id.wav');
+      final newPath = '${(await _dir()).path}${Platform.pathSeparator}$id.wav';
+      _audio[id] = mono;
+      peaks[id] = MsDsp.peaks(mono, per: peakEvery);
+      final take = MsTake(id: id, name: n > 0 ? takeName : 'Take', path: newPath, length: mono.length);
+      final c = MsClip(id: DrumPattern.newId(), takeId: id, start: from, offset: k0, length: mono.length - k0, fadeIn: 64, fadeOut: 64);
+      edit(() {
+        p.takes.add(take);
+        _place(t, c);
+      });
+      selectedClip.value = c.id;
+    } catch (e, s) {
+      CrashLog.error(e, s, where: 'record studio take');
+    } finally {
+      livePeaks.clear();
+    }
+  }
+
+  @override
+  void onClose() {
+    _stopVoices();
+    _rec.dispose();
+    super.onClose();
+  }
+}

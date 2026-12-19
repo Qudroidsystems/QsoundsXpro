@@ -16,6 +16,7 @@ class Nav {
   static const kit = 9;
   static const breaker = 10;
   static const keys = 11;
+  static const recordStudio = 20; // multitrack Record Studio
   static const music = 21; // music player
 
   static final RxInt tab = sequencer.obs;

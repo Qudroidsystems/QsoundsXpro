@@ -505,7 +505,7 @@ class _SeparationLine extends StatelessWidget {
           if (retry) ...[
             const SizedBox(width: 10),
             QsPressable(
-              onTap: () => onSeparate!(4),
+              onTap: () => onSeparate!(StemsService.to.stemsAskedFor(s)),
               child: Text(s.status == 'failed' ? 'Try again' : 'Separate', style: TextStyle(color: Qs.purple, fontSize: 13.5, fontWeight: FontWeight.w600)),
             ),
           ],

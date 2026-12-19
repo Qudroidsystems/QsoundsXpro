@@ -36,8 +36,8 @@ class StemsService extends GetxService {
     songs.assignAll(await LocalDb.instance.songs());
     // An upload cut off when the app closed: the song is still here, separate it again from its menu.
     for (final x in songs.where((x) => x.status == 'uploading' || (x.status == 'processing' && x.serverId == null))) {
+      x.message = 'Not separated · the ${x.status == 'uploading' ? 'upload' : 'separation'} was interrupted';
       x.status = 'failed';
-      x.message = 'Not separated · the upload was interrupted';
       await LocalDb.instance.saveSong(x);
     }
     if (songs.any((s) => s.status == 'processing')) _startPolling();
@@ -57,7 +57,16 @@ class StemsService extends GetxService {
     return (dot > 0 ? name.substring(0, dot) : name).replaceAll('_', ' ').trim();
   }
 
+  /// Songs deleted since the app started: work still finishing for one must not bring it back.
+  final _deleted = <String>{};
+
+  /// How many stems each song was last asked to be split into, for trying again.
+  final _askedFor = <String, int>{};
+
+  int stemsAskedFor(Song s) => _askedFor[s.id] ?? 4;
+
   Future<void> _save(Song s) async {
+    if (_deleted.contains(s.id)) return;
     await LocalDb.instance.saveSong(s);
     final i = songs.indexWhere((x) => x.id == s.id);
     if (i < 0) {
@@ -96,6 +105,8 @@ class StemsService extends GetxService {
     if (_cancels.containsKey(song.id)) return;
     final cancel = Completer<void>();
     _cancels[song.id] = cancel;
+    _askedFor[song.id] = stemCount;
+    song.serverId = null; // an earlier try on the server is over: don't ask it about this one
     final source = song.stems.first.path;
     song.status = 'processing';
     song.message = 'Getting the separator ready…';
@@ -140,6 +151,7 @@ class StemsService extends GetxService {
       await _reloadIfPlaying(song);
       unawaited(_analyse(song));
     } on SeparationCancelled {
+      await _removeParts(song);
       song.status = 'ready';
       song.message = null;
       await _save(song);
@@ -152,6 +164,17 @@ class StemsService extends GetxService {
     } finally {
       _cancels.remove(song.id);
     }
+  }
+
+  /// Unfinished stem files left by a cancelled separation.
+  Future<void> _removeParts(Song s) async {
+    if (_deleted.contains(s.id)) return; // its folder is gone
+    try {
+      final dir = await _songDir(s.id);
+      await for (final f in dir.list()) {
+        if (f is File && f.path.endsWith('.wav.part')) await f.delete();
+      }
+    } catch (_) {}
   }
 
   /// Stops a separation on this computer; the song stays as its mix.
@@ -232,6 +255,7 @@ class StemsService extends GetxService {
       await _save(song);
       throw const CloudError(401, 'sign_in', 'Sign in to separate songs into stems.');
     }
+    _askedFor[song.id] = stemCount;
     final path = song.stems.first.path;
     song.status = 'uploading';
     song.message = 'Uploading…';
@@ -413,6 +437,8 @@ class StemsService extends GetxService {
   }
 
   Future<void> delete(Song s) async {
+    _deleted.add(s.id);
+    cancelHere(s);
     await LocalDb.instance.deleteSong(s.id);
     songs.removeWhere((x) => x.id == s.id);
     try {

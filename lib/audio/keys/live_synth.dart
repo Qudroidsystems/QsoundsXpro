@@ -9,6 +9,7 @@ import '../../services/crash_log.dart';
 import 'instrument.dart';
 import 'macros.dart';
 import 'synth_patch.dart';
+import 'wavetable.dart';
 
 /// The live synth engine (native/qssynth) through dart:ffi: Mac and Windows (Linux if built).
 class QsSynthLib {
@@ -23,7 +24,8 @@ class QsSynthLib {
         _midi = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32), void Function(int, int, int, int)>('qs_synth_midi'),
         _allOff = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_all_notes_off'),
         _error = l.lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>('qs_synth_error'),
-        _steps = _optional(() => l.lookupFunction<Void Function(Int32, Int32, Pointer<Float>, Int32), void Function(int, int, Pointer<Float>, int)>('qs_synth_lfo_steps'));
+        _steps = _optional(() => l.lookupFunction<Void Function(Int32, Int32, Pointer<Float>, Int32), void Function(int, int, Pointer<Float>, int)>('qs_synth_lfo_steps')),
+        _wavetable = _optional(() => l.lookupFunction<Void Function(Int32, Int32, Pointer<Float>, Int32), void Function(int, int, Pointer<Float>, int)>('qs_synth_wavetable'));
 
   /// A function only newer builds of the library have (null in an older one: rebuild native/qssynth).
   static T? _optional<T>(T Function() find) {
@@ -44,7 +46,10 @@ class QsSynthLib {
   final void Function(int, int, int, int) _midi;
   final void Function(int) _allOff;
   final Pointer<Utf8> Function() _error;
-  final void Function(int, int, Pointer<Float>, int)? _steps;
+  final void Function(int, int, Pointer<Float>, int)? _steps, _wavetable;
+
+  /// Whether this build of the library plays the player's own wavetables.
+  bool get playsWavetables => _wavetable != null;
 
   static QsSynthLib? _lib;
   static bool _tried = false;
@@ -214,6 +219,10 @@ class LiveSynthInstrument extends KeysInstrument {
       _p(b + 7, o.ratio);
       _p(b + 8, o.unison.toDouble());
       _p(b + 9, o.spread);
+      if (o.wave == SynthWave.wavetable && o.table != _e.tables[i]) {
+        _e.tables[i] = o.table;
+        _sendTable(_e, i, o.table);
+      }
     }
     _p(_sub, p.subLevel);
     _p(_noise, p.noiseLevel);
@@ -314,6 +323,19 @@ class LiveSynthInstrument extends KeysInstrument {
     }
   }
 
+  /// Gives oscillator [osc] of [e] the player's wavetable [file] (null: the built-in one) once it is read.
+  Future<void> _sendTable(_Engine e, int osc, String? file) async {
+    final send = _lib._wavetable;
+    if (send == null) return;
+    final t = file == null ? null : await WavetableLibrary.to.load(file);
+    if (_gone || e.tables[osc] != file) return; // closed, or another was chosen meanwhile
+    if (t == null) return send(e.id, osc, nullptr, 0);
+    final buf = malloc<Float>(t.samples.length);
+    buf.asTypedList(t.samples.length).setAll(0, t.samples);
+    send(e.id, osc, buf, t.frames);
+    malloc.free(buf);
+  }
+
   /// Which scenes a note goes to.
   Iterable<_Engine> _route(int channel, int note) {
     final b = _b;
@@ -407,4 +429,5 @@ class _Engine {
   LiveSettings? live;
   String? tuningKey, msegKey;
   final stepsKeys = List<String?>.filled(6, null);
+  final tables = List<String?>.filled(3, null);
 }

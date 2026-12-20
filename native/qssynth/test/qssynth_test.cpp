@@ -493,6 +493,52 @@ int main()
 		CHECK(crossings(b) > 2600 && crossings(b) < 2900, "ring fx crossings %.1f", crossings(b));
 		qs_synth_destroy(s);
 	}
+	{  // A wavetable from outside: a sine frame and one at twice the pitch; the shape picks.
+		std::vector<float> w(2 * QS_WT_SIZE);
+		for (int i = 0; i < QS_WT_SIZE; i++) {
+			w[i] = 0.2f + 0.3f * static_cast<float>(std::sin(2 * M_PI * i / QS_WT_SIZE));  // quiet, off centre
+			w[QS_WT_SIZE + i] = 0.3f * static_cast<float>(std::sin(4 * M_PI * i / QS_WT_SIZE));
+		}
+		auto play = [&](float shape, int count, int note) {
+			const int s = sine();
+			qs_synth_param(s, QS_OSC + QS_OSC_WAVE, 4);
+			qs_synth_param(s, QS_OSC + QS_OSC_SHAPE, shape);
+			qs_synth_wavetable(s, 0, w.data(), count);
+			qs_synth_midi(s, 0x90, note, 100);
+			render(s, 0.1);
+			const auto b = render(s, 1.0);
+			CHECK(clean(b) && rms(b) > 0.05, "own wavetable not clean or too quiet: %.4f", rms(b));
+			// Back to the built-in table while the note sounds.
+			qs_synth_wavetable(s, 0, nullptr, 0);
+			CHECK(clean(render(s, 0.1)), "taking a wavetable away is not clean");
+			qs_synth_destroy(s);
+			return crossings(b);
+		};
+		CHECK(std::fabs(play(0, 2, 69) - 880) < 4, "own wavetable, first frame");
+		CHECK(std::fabs(play(1, 2, 69) - 1760) < 6, "own wavetable, last frame");
+		CHECK(std::fabs(play(1, 1, 69) - 880) < 4, "own wavetable, one frame");
+		// High notes of a bright table stay free of aliases: a saw at C8 (4186 Hz) has 5 harmonics
+		// below 24 kHz, all multiples of its pitch, so it repeats every period.
+		for (int i = 0; i < QS_WT_SIZE; i++) w[i] = 2.f * i / QS_WT_SIZE - 1;
+		const int s = sine();
+		qs_synth_param(s, QS_OSC + QS_OSC_WAVE, 4);
+		qs_synth_wavetable(s, 0, w.data(), 1);
+		qs_synth_midi(s, 0x90, 108, 100);
+		render(s, 0.1);
+		const auto b = render(s, 1.0);
+		double low = 0, re = 0, im = 0, all = 0;
+		for (size_t i = 0; i < b.size() / 2; i++) all += b[i * 2] * b[i * 2];
+		for (double hz = 200; hz < 3900; hz += 100) {
+			re = im = 0;
+			for (size_t i = 0; i < b.size() / 2; i++) {
+				re += b[i * 2] * std::cos(2 * M_PI * hz * i / R);
+				im += b[i * 2] * std::sin(2 * M_PI * hz * i / R);
+			}
+			low = std::max(low, 2 * (re * re + im * im) / (b.size() / 2) / all);
+		}
+		CHECK(low < 1e-3, "own wavetable aliases below the note: %.5f", low);
+		qs_synth_destroy(s);
+	}
 	{  // Speed: 16 notes × 2 oscillators × 7 unison voices, filter, delay, reverb.
 		const int s = qs_synth_create(R);
 		qs_synth_param(s, QS_OSC + QS_OSC_UNISON, 7);

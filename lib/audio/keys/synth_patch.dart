@@ -59,6 +59,7 @@ class SynthOsc {
     this.ratio = 2,
     this.unison = 1,
     this.spread = 12,
+    this.table,
   });
 
   bool on;
@@ -82,6 +83,10 @@ class SynthOsc {
   int unison;
   double spread;
 
+  /// Wavetable: the player's file it plays (in WavetableLibrary, live engine only); null for the
+  /// built-in table.
+  String? table;
+
   /// The oscillator's pitch as a multiple of the note's.
   double get pitch => pow(2, octave + (semi + fine / 100) / 12).toDouble();
 
@@ -96,6 +101,7 @@ class SynthOsc {
         'ratio': ratio,
         'unison': unison,
         'spread': spread,
+        if (table != null) 'table': table,
       };
 
   factory SynthOsc.fromJson(Map j) {
@@ -113,6 +119,7 @@ class SynthOsc {
       ratio: n('ratio', d.ratio, 0.5, 8),
       unison: i('unison', 1, 1, 7),
       spread: n('spread', d.spread, 0, 50),
+      table: j['table'] is String ? j['table'] as String : null,
     );
   }
 }

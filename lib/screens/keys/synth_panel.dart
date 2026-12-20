@@ -9,6 +9,7 @@ import '../../audio/keys/keys_service.dart';
 import '../../audio/keys/live_synth.dart';
 import '../../audio/keys/macros.dart';
 import '../../audio/keys/tuning.dart';
+import '../../audio/keys/wavetable.dart';
 import '../../controllers/player.dart';
 import '../../services/file_chooser.dart';
 import '../pro/panes.dart' show Segmented;
@@ -43,6 +44,12 @@ class _SynthPanelState extends State<SynthPanel> {
   void dispose() {
     _name.dispose();
     super.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WavetableLibrary.to.refresh();
   }
 
   /// The scene being edited: 0 A, 1 B.
@@ -389,6 +396,50 @@ class _SynthPanelState extends State<SynthPanel> {
         ]),
       ];
 
+  /// Adds wavetable files to the library and plays the first with oscillator [i].
+  Future<void> _loadWavetables(int i) async {
+    final paths = await FileChooser.pickPaths(extensions: const ['wav', 'wt'], prompt: 'Choose wavetables (WAV or Surge .wt)');
+    String? first;
+    Object? problem;
+    for (final p in paths) {
+      try {
+        final name = await WavetableLibrary.to.add(p);
+        first ??= name;
+      } catch (e) {
+        problem = e;
+      }
+    }
+    if (!mounted) return;
+    if (first != null) _sedit((p) => p.oscs[i].table = first);
+    if (problem != null) QsToast.error(problem);
+  }
+
+  /// Which wavetable an oscillator plays, and what it looks like at its position.
+  Widget _wavetable(int i, SynthOsc o) => Obx(() {
+        final files = WavetableLibrary.to.files.toList();
+        final t = o.table;
+        final missing = t != null && !files.contains(t);
+        final items = [null, ...files, if (missing) t];
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            SizedBox(width: 66, child: Text('Table', style: Qs.small)),
+            Expanded(
+              child: _dropdown(
+                [for (final f in items) f == null ? 'Built-in' : '${WavetableLibrary.title(f)}${f == t && missing ? ' (missing)' : ''}'],
+                items.indexOf(t),
+                (v) => _sedit((p) => p.oscs[i].table = items[v]),
+              ),
+            ),
+            QsIconButton(Icons.file_open_outlined, size: 26, iconSize: 15, tooltip: 'Load wavetables (WAV or Surge .wt)', onPressed: () => _loadWavetables(i)),
+          ]),
+          if (t != null && !missing)
+            FutureBuilder<Wavetable?>(
+              future: WavetableLibrary.to.load(t),
+              builder: (_, s) => SizedBox(height: 46, child: s.data == null ? null : CustomPaint(size: Size.infinite, painter: _TablePainter(s.data!, o.shape, Qs.purple, Qs.line))),
+            ),
+        ]);
+      });
+
   Future<void> _loadScala() async {
     final paths = await FileChooser.pickPaths(extensions: const ['scl'], prompt: 'Choose a Scala tuning file', multiple: false);
     if (paths.isEmpty) return;
@@ -438,6 +489,7 @@ class _SynthPanelState extends State<SynthPanel> {
       ]),
       _slider('Fine', (o.fine + 50) / 100, (v) => _sedit((p) => p.oscs[i].fine = ((v * 100 - 50).abs() < 2 ? 0 : v * 100 - 50)), '${o.fine >= 0 ? '+' : ''}${o.fine.round()} ct'),
       _slider('Level', o.level, (v) => _sedit((p) => p.oscs[i].level = v), '${(o.level * 100).round()}%'),
+      if (o.wave == SynthWave.wavetable && live && (QsSynthLib.instance?.playsWavetables ?? false)) _wavetable(i, o),
       if (shape != null) _slider(shape, o.shape, (v) => _sedit((p) => p.oscs[i].shape = v), '${(o.shape * 100).round()}%'),
       if (o.wave == SynthWave.fm) _slider('Ratio', (o.ratio - 0.5) / 7.5, (v) => _sedit((p) => p.oscs[i].ratio = max(0.5, ((0.5 + v * 7.5) * 2).roundToDouble() / 2)), '×${o.ratio.toStringAsFixed(1)}'),
       Row(children: [
@@ -481,6 +533,33 @@ class _SynthPanelState extends State<SynthPanel> {
   static double _logPos(double v, double lo, double hi) => log(v.clamp(lo, hi) / lo) / log(hi / lo);
   static double _logVal(double p, double lo, double hi) => lo * pow(hi / lo, p.clamp(0.0, 1.0)).toDouble();
   static String _secs(double v) => v < 1 ? '${(v * 1000).round()} ms' : '${v.toStringAsFixed(2)} s';
+}
+
+/// One cycle of a wavetable at a position.
+class _TablePainter extends CustomPainter {
+  _TablePainter(this.table, this.position, this.color, this.grid);
+
+  final Wavetable table;
+  final double position;
+  final Color color, grid;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mid = size.height / 2;
+    canvas.drawLine(Offset(0, mid), Offset(size.width, mid), Paint()..color = grid);
+    final path = Path();
+    for (var i = 0; i < Wavetable.size; i += 8) {
+      final x = i / (Wavetable.size - 1) * size.width, y = mid - table.at(position, i) * (mid - 2);
+      i == 0 ? path.moveTo(x, y) : path.lineTo(x, y);
+    }
+    canvas.drawPath(path, Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5);
+  }
+
+  @override
+  bool shouldRepaint(_TablePainter old) => old.table != table || old.position != position;
 }
 
 /// The amplitude envelope's shape: attack, decay to sustain, a held stretch, release.

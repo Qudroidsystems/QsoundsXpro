@@ -153,6 +153,13 @@ QS_API void qs_synth_mseg(int instance, const float* xy, int count);
 #define QS_LFOS 6
 QS_API void qs_synth_lfo_steps(int instance, int lfo, const float* steps, int count);
 
+/* The wavetable oscillator [osc] (0..2) plays instead of the built-in one: [count] frames
+   (1..QS_WT_FRAMES) of QS_WT_SIZE samples each, one after the other; the shape moves through them.
+   Any offset is removed and the loudest frame made full level. Null for the built-in table. */
+#define QS_WT_SIZE 2048
+#define QS_WT_FRAMES 64
+QS_API void qs_synth_wavetable(int instance, int osc, const float* frames, int count);
+
 /* 128 frequencies (Hz), one per MIDI note; null for equal temperament at A4 = 440 Hz. */
 QS_API void qs_synth_tuning(int instance, const float* hz);
 

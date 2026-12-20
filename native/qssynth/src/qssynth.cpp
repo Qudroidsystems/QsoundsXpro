@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -92,6 +93,64 @@ Tables& tables()
 	static Tables t;
 	return t;
 }
+
+// In place, radix 2; not scaled.
+void fft(std::vector<std::complex<double>>& x, bool inverse)
+{
+	const size_t n = x.size();
+	for (size_t i = 1, j = 0; i < n; i++) {
+		size_t bit = n >> 1;
+		for (; j & bit; bit >>= 1) j ^= bit;
+		j ^= bit;
+		if (i < j) std::swap(x[i], x[j]);
+	}
+	for (size_t len = 2; len <= n; len <<= 1) {
+		const double a = (inverse ? 2 : -2) * M_PI / static_cast<double>(len);
+		std::vector<std::complex<double>> w(len / 2);
+		for (size_t k = 0; k < len / 2; k++) w[k] = std::polar(1.0, a * static_cast<double>(k));
+		for (size_t i = 0; i < n; i += len)
+			for (size_t k = 0; k < len / 2; k++) {
+				const auto u = x[i + k], v = x[i + k + len / 2] * w[k];
+				x[i + k] = u + v;
+				x[i + k + len / 2] = u - v;
+			}
+	}
+}
+
+// A wavetable from outside, band-limited at the same octave levels as the built-in one.
+struct UserTable {
+	int frames = 0;  // at least 2 (a single frame is doubled)
+	std::vector<float> data;
+	const float* at(int f, int l) const { return &data[(static_cast<size_t>(f) * kLevels + l) * (kTable + 1)]; }
+	UserTable(const float* in, int count)
+	{
+		frames = std::max(2, count);
+		data.assign(static_cast<size_t>(frames) * kLevels * (kTable + 1), 0.f);
+		float peak = 1e-6f;
+		for (int f = 0; f < frames; f++) {
+			const float* src = in + static_cast<size_t>(std::min(f, count - 1)) * kTable;
+			std::vector<std::complex<double>> spec(kTable), x;
+			for (int i = 0; i < kTable; i++) spec[i] = std::isfinite(src[i]) ? src[i] : 0.f;
+			fft(spec, false);
+			for (int l = 0; l < kLevels; l++) {
+				const int kmax = std::max(1, std::min(kTable / 2 - 1, static_cast<int>(24000.f / (20.f * std::pow(2.f, l + 1)))));
+				x.assign(kTable, 0.0);
+				for (int k = 1; k <= kmax; k++) {
+					x[k] = spec[k];
+					x[kTable - k] = spec[kTable - k];
+				}
+				fft(x, true);
+				float* t = &data[(static_cast<size_t>(f) * kLevels + l) * (kTable + 1)];
+				for (int i = 0; i < kTable; i++) {
+					t[i] = static_cast<float>(x[i].real() / kTable);
+					peak = std::max(peak, std::fabs(t[i]));
+				}
+				t[kTable] = t[0];
+			}
+		}
+		for (auto& v : data) v /= peak;
+	}
+};
 
 inline float readTable(const float* t, float phase)
 {
@@ -874,6 +933,9 @@ struct Synth {
 		return P(b + QS_LFO_RATE);
 	}
 
+	// Wavetables from files; swapped only under g_lock, which the audio thread holds to render.
+	std::unique_ptr<UserTable> userTable[kOscs];
+
 	std::vector<float> delayL, delayR;
 	int delayPos = 0;
 	Reverb reverb;
@@ -1361,11 +1423,13 @@ struct Synth {
 			s.brightC = 1.f - std::exp(-2 * kPi * std::min(cut, fr * 0.45f) / fr);
 			if (s.wave == 4) {
 				const int level = std::clamp(static_cast<int>(std::log2(std::max(1.f, hz * std::pow(2.f, spread / 1200.f) * 1.25f / 20.f))), 0, kLevels - 1);
-				const float pos = s.shape * (kFrames - 1);
-				const int f0 = std::min(kFrames - 2, static_cast<int>(pos));
+				const UserTable* ut = userTable[o].get();
+				const int frames = ut ? ut->frames : kFrames;
+				const float pos = s.shape * (frames - 1);
+				const int f0 = std::min(frames - 2, static_cast<int>(pos));
 				s.morph = pos - f0;
-				s.table0 = tables().at(f0, level);
-				s.table1 = tables().at(f0 + 1, level);
+				s.table0 = ut ? ut->at(f0, level) : tables().at(f0, level);
+				s.table1 = ut ? ut->at(f0 + 1, level) : tables().at(f0 + 1, level);
 			}
 			if (s.wave == 9) {
 				s.strDamp = 0.5f - 0.45f * s.shape;
@@ -1712,6 +1776,16 @@ void qs_synth_lfo_steps(int id, int lfo, const float* steps, int count)
 	st.count = std::min(count, QS_LFO_STEPS);
 	for (int i = 0; i < st.count; i++) st.v[i] = std::isfinite(steps[i]) ? std::clamp(steps[i], -1.f, 1.f) : 0.f;
 	s->stepsDirty.store(true);
+}
+
+void qs_synth_wavetable(int id, int osc, const float* frames, int count)
+{
+	if (osc < 0 || osc >= kOscs) return;
+	// Made before taking the lock, so the sound goes on meanwhile; the old one is freed after it.
+	std::unique_ptr<UserTable> t;
+	if (frames && count > 0) t = std::make_unique<UserTable>(frames, std::min(count, QS_WT_FRAMES));
+	std::lock_guard<std::mutex> l(g_lock);
+	if (auto* s = find(id)) std::swap(s->userTable[osc], t);
 }
 
 void qs_synth_tuning(int id, const float* hz)

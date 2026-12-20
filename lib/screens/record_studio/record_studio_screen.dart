@@ -39,10 +39,16 @@ class _RecordStudioScreenState extends State<RecordStudioScreen> {
   final _focus = FocusNode();
   double _pps = 60; // pixels per second
   Worker? _follow;
+  Worker? _problems;
 
   @override
   void initState() {
     super.initState();
+    _problems = ever<String?>(_s.problem, (m) {
+      if (m == null) return;
+      if (mounted) Toaster.show(context, m, duration: const Duration(seconds: 6));
+      _s.problem.value = null;
+    });
     // Keep the playhead in view while playing.
     _follow = ever<int>(_s.playhead, (at) {
       if (!_s.playing.value || !_h.hasClients) return;
@@ -57,6 +63,7 @@ class _RecordStudioScreenState extends State<RecordStudioScreen> {
   @override
   void dispose() {
     _follow?.dispose();
+    _problems?.dispose();
     _h.dispose();
     _focus.dispose();
     super.dispose();
@@ -196,7 +203,7 @@ class _Toolbar extends StatelessWidget {
             )),
         Obx(() => _Btn(
               icon: s.recording.value ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
-              tip: 'Record on the armed track (R)',
+              tip: 'Record on the armed tracks (R)',
               color: Qs.red,
               on: s.recording.value,
               onTap: () => onRun(s.record),
@@ -418,7 +425,8 @@ class _TrackHeader extends StatelessWidget {
     final t = track;
     return Obx(() {
       final selected = s.selectedTrack.value == t.id;
-      final armed = s.armed.value == t.id;
+      final armed = s.isArmed(t.id);
+      final several = s.canArmSeveral;
       return GestureDetector(
         onTap: () => s.selectTrack(t.id),
         child: Container(
@@ -469,7 +477,9 @@ class _TrackHeader extends StatelessWidget {
               _Small(label: '●', tip: 'Arm for recording', on: armed, color: Qs.red, onTap: () => s.arm(t.id)),
               _Small(label: 'M', tip: 'Mute', on: t.mute, color: Qs.orange, onTap: () => s.toggleMute(t.id)),
               _Small(label: 'S', tip: 'Solo', on: t.solo, color: Qs.yellow, onTap: () => s.toggleSolo(t.id)),
-              _Small(label: 'FX', tip: 'Effects', on: !t.fx.isEmpty, color: Qs.purple, onTap: () => _editFx(context, t)),
+              if (!compact || !several) // in a narrow window, the track's menu has them
+                _Small(label: 'FX', tip: 'Effects', on: !t.fx.isEmpty, color: Qs.purple, onTap: () => _editFx(context, t)),
+              if (several) _InputPicker(track: t),
               if (!compact) ...[
                 const SizedBox(width: 4),
                 Expanded(child: _MiniLevel(track: t)),
@@ -482,7 +492,33 @@ class _TrackHeader extends StatelessWidget {
   }
 }
 
-/// The input meter on the armed track while recording.
+/// Which input of the interface a track records.
+class _InputPicker extends StatelessWidget {
+  const _InputPicker({required this.track});
+
+  final MsTrack track;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = RecordStudio.to;
+    return PopupMenuButton<int>(
+      tooltip: 'Input of the interface',
+      color: Qs.raised,
+      onSelected: (c) => s.setTrackInput(track.id, c),
+      itemBuilder: (_) => [for (var c = 0; c < s.inputChannels.value; c++) PopupMenuItem(value: c, child: Text('Input ${c + 1}'))],
+      child: Container(
+        width: 32,
+        height: 24,
+        padding: const EdgeInsets.symmetric(horizontal: 3),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(color: Qs.field, borderRadius: BorderRadius.circular(5), border: Border.all(color: Qs.line)),
+        child: FittedBox(fit: BoxFit.scaleDown, child: Text('In ${track.input + 1}', style: TextStyle(color: Qs.text, fontSize: 10, fontWeight: FontWeight.w700))),
+      ),
+    );
+  }
+}
+
+/// The input meter on an armed track, while recording or hearing the input.
 class _MiniLevel extends StatelessWidget {
   const _MiniLevel({required this.track});
 
@@ -492,8 +528,7 @@ class _MiniLevel extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = RecordStudio.to;
     return Obx(() {
-      final live = s.armed.value == track.id && s.recording.value;
-      final v = live ? s.level.value : 0.0;
+      final v = s.isArmed(track.id) ? s.levels[track.id] ?? 0.0 : 0.0;
       return Container(
         height: 6,
         decoration: BoxDecoration(color: Qs.field, borderRadius: BorderRadius.circular(3)),
@@ -614,7 +649,7 @@ class _Lane extends StatelessWidget {
           for (final c in t.clips) _ClipView(track: t, clip: c, perSample: perSample, color: color, index: index),
           // The take being recorded.
           Obx(() {
-            if (!s.recording.value || s.armed.value != t.id || s.playhead.value <= s.recFrom.value) return const SizedBox.shrink();
+            if (!s.recording.value || !s.isArmed(t.id) || s.playhead.value <= s.recFrom.value) return const SizedBox.shrink();
             final left = s.recFrom.value * perSample;
             final w = (s.playhead.value - s.recFrom.value) * perSample;
             return Positioned(
@@ -624,7 +659,7 @@ class _Lane extends StatelessWidget {
               bottom: 4,
               child: Container(
                 decoration: BoxDecoration(color: Qs.red.withValues(alpha: 0.25), borderRadius: BorderRadius.circular(6), border: Border.all(color: Qs.red)),
-                child: CustomPaint(painter: _LivePainter(List.of(s.livePeaks), Qs.red)),
+                child: CustomPaint(painter: _LivePainter(List.of(s.livePeaks[t.id] ?? const <double>[]), Qs.red)),
               ),
             );
           }),
@@ -865,7 +900,7 @@ class _Mixer extends StatelessWidget {
           ]),
         ),
         VerticalDivider(width: 1, color: Qs.line),
-        SizedBox(width: 250, child: _InputPanel()),
+        SizedBox(width: 250, child: _InputPanel(onRun: onRun)),
       ]),
     );
   }
@@ -997,6 +1032,10 @@ class _MasterStrip extends StatelessWidget {
 
 /// Input, latency and click settings.
 class _InputPanel extends StatelessWidget {
+  const _InputPanel({required this.onRun});
+
+  final Future<void> Function(Future<void> Function()) onRun;
+
   @override
   Widget build(BuildContext context) {
     final s = RecordStudio.to;
@@ -1015,16 +1054,39 @@ class _InputPanel extends StatelessWidget {
             DropdownMenuItem(value: '', child: Text('System default', style: Qs.body)),
             for (final d in list) DropdownMenuItem(value: d.id, child: Text(d.label, overflow: TextOverflow.ellipsis, style: Qs.body)),
           ],
-          onChanged: (id) => s.input.value = list.where((d) => d.id == id).firstOrNull,
+          onChanged: s.recording.value ? null : s.setInput,
         );
       }),
+      if (s.engine != null)
+        Obx(() => SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Text('Hear yourself', style: Qs.body),
+              subtitle: Text('The armed tracks, with their effects. Headphones only: speakers will howl.', style: Qs.small.copyWith(fontSize: 11)),
+              value: s.monitor.value,
+              activeThumbColor: Qs.purple,
+              onChanged: (v) => onRun(() => s.setMonitor(v)),
+            )),
       const SizedBox(height: 10),
       QsCaps('Latency fix'),
       Row(children: [
-        Expanded(child: Slider(value: p.latencyMs.clamp(-200, 400), min: -200, max: 400, divisions: 120, onChanged: s.setLatency, activeColor: Qs.purple)),
-        SizedBox(width: 56, child: Text('${p.latencyMs.round()} ms', style: Qs.small)),
+        Expanded(child: Slider(value: s.latencyMs.clamp(-200, 400), min: -200, max: 400, divisions: 120, onChanged: s.setLatency, activeColor: Qs.purple)),
+        SizedBox(width: 56, child: Text('${s.latencyMs.round()} ms', style: Qs.small)),
       ]),
       Text('If new takes sound late against the others, raise this until they line up.', style: Qs.small.copyWith(fontSize: 11)),
+      if (s.engine != null)
+        Obx(() => Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: s.measuring.value || s.recording.value
+                    ? null
+                    : () => onRun(() async {
+                          final ms = await s.measureLatency();
+                          if (context.mounted) Toaster.show(context, 'Latency measured: ${ms.round()} ms.');
+                        }),
+                child: Text(s.measuring.value ? 'Listening…' : 'Measure it (plays 5 beeps)', style: TextStyle(color: Qs.purple, fontSize: 12)),
+              ),
+            )),
       const SizedBox(height: 10),
       QsCaps('Click volume'),
       Slider(value: p.clickVolume, onChanged: s.setClickVolume, activeColor: Qs.purple),

@@ -13,6 +13,7 @@ import 'package:record/record.dart';
 import '../audio/keys/keys_fx.dart';
 import '../audio/multitrack/ms_dsp.dart';
 import '../audio/multitrack/ms_model.dart';
+import '../audio/multitrack/ms_native.dart';
 import '../audio/music_player.dart';
 import '../audio/pattern.dart';
 import '../audio/recorder.dart';
@@ -28,7 +29,16 @@ import 'player.dart';
 ///
 /// Every track is mixed in Dart (see [MsDsp]) and played as its own SoLoud voice, all started
 /// together in a voice group, so volume, pan, mute and solo change live while playing.
+///
+/// On computers with the recording engine (native/qsrec, see [MsNative]) several tracks record at
+/// once from an interface's inputs, the player can hear themself through the effects, and the song
+/// plays from that engine while recording. Elsewhere one track records with the `record` package.
 class RecordStudio extends GetxService {
+  RecordStudio({MsEngine? engine}) : engine = engine ?? MsNative.instance;
+
+  /// The native recording engine, where there is one.
+  final MsEngine? engine;
+
   static RecordStudio get to => Get.find();
 
   static const rate = MsProject.rate;
@@ -47,7 +57,9 @@ class RecordStudio extends GetxService {
 
   final RxnString selectedTrack = RxnString();
   final RxnString selectedClip = RxnString();
-  final RxnString armed = RxnString();
+
+  /// The tracks to record on: one, or several with the native engine and an interface.
+  final RxList<String> armed = <String>[].obs;
 
   final RxBool playing = false.obs;
   final RxBool recording = false.obs;
@@ -58,12 +70,21 @@ class RecordStudio extends GetxService {
   /// The playhead on the timeline (samples). Negative during the count-in.
   final RxInt playhead = 0.obs;
 
-  /// Input level 0–1 while recording.
-  final RxDouble level = 0.0.obs;
+  /// Input level 0–1 of each armed track, while recording or hearing the input.
+  final RxMap<String, double> levels = <String, double>{}.obs;
 
-  /// Where the take being recorded started, and the outline of it so far (one value per 50 ms).
+  /// Hear the armed tracks' inputs through their effects (native engine).
+  final RxBool monitor = false.obs;
+
+  /// How many channels the chosen input has.
+  final RxInt inputChannels = 1.obs;
+
+  /// True while the delay of the input and output is being measured.
+  final RxBool measuring = false.obs;
+
+  /// Where the takes being recorded started, and their outlines so far, by track.
   final RxInt recFrom = 0.obs;
-  final RxList<double> livePeaks = <double>[].obs;
+  final Map<String, List<double>> livePeaks = {};
 
   final RxList<InputDevice> inputs = <InputDevice>[].obs;
   final Rxn<InputDevice> input = Rxn<InputDevice>();
@@ -99,9 +120,9 @@ class RecordStudio extends GetxService {
   DateTime? _playWall; // null until the song rolls
   bool _startingRec = false;
 
-  /// The track being recorded on: it can't be disarmed or deleted until the take is in.
-  String? _recTrack;
-  String? _recPath;
+  /// The tracks being recorded on and their files: they can't be disarmed or deleted until the
+  /// takes are in.
+  final Map<String, String> _recFiles = {};
   StreamSubscription? _amp;
 
   bool get canUndo => _undo.isNotEmpty;
@@ -145,7 +166,8 @@ class RecordStudio extends GetxService {
     _mixed.clear();
     selectedClip.value = null;
     selectedTrack.value = p.tracks.firstOrNull?.id;
-    armed.value = p.tracks.firstOrNull?.id;
+    armed.assignAll([?p.tracks.firstOrNull?.id]);
+    unawaited(_syncEngine());
     playhead.value = 0;
     version.value++;
     unawaited(_loadTakes());
@@ -244,7 +266,8 @@ class RecordStudio extends GetxService {
 
   void _fixSelection() {
     if (track(selectedTrack.value) == null) selectedTrack.value = p.tracks.firstOrNull?.id;
-    if (track(armed.value) == null) armed.value = null;
+    armed.removeWhere((id) => track(id) == null);
+    unawaited(_syncEngine());
     if (clip(selectedClip.value) == null) selectedClip.value = null;
   }
 
@@ -320,6 +343,11 @@ class RecordStudio extends GetxService {
   }
 
   void setLatency(double ms) {
+    if (engine != null) {
+      _box.write(_latencyKey, ms.clamp(-500, 500).roundToDouble());
+      version.value++;
+      return;
+    }
     p.latencyMs = ms.clamp(-500, 500).roundToDouble();
     _changed(remix: false);
   }
@@ -342,7 +370,7 @@ class RecordStudio extends GetxService {
   }
 
   void removeTrack(String id) {
-    if (id == _recTrack) return;
+    if (_recFiles.containsKey(id)) return;
     edit(() => p.tracks.removeWhere((t) => t.id == id));
     _mixed.remove(id);
     _fixSelection();
@@ -362,8 +390,36 @@ class RecordStudio extends GetxService {
   }
 
   void arm(String id) {
-    if (_recTrack != null) return;
-    armed.value = armed.value == id ? null : id;
+    if (_recFiles.isNotEmpty || _startingRec) return;
+    final t = track(id);
+    if (t == null) return;
+    if (armed.contains(id)) {
+      armed.remove(id);
+    } else if (!canArmSeveral) {
+      armed.assignAll([id]);
+    } else {
+      // An input of its own, if another armed track already records this one.
+      final taken = {for (final a in armed) track(a)?.input};
+      if (taken.contains(t.input) || t.input >= inputChannels.value) {
+        t.input = List.generate(inputChannels.value, (i) => i).firstWhere((i) => !taken.contains(i), orElse: () => 0);
+        _changed(remix: false);
+      }
+      armed.add(id);
+    }
+    unawaited(_syncEngine());
+  }
+
+  bool isArmed(String id) => armed.contains(id);
+
+  /// Several tracks can record at once: an interface with more than one input.
+  bool get canArmSeveral => engine != null && inputChannels.value > 1;
+
+  /// Chooses which channel of the input a track records.
+  void setTrackInput(String id, int channel) {
+    if (_recFiles.isNotEmpty) return;
+    track(id)?.input = max(0, channel);
+    _changed(remix: false);
+    unawaited(_syncEngine());
   }
 
   void selectTrack(String id) => selectedTrack.value = id;
@@ -400,6 +456,7 @@ class RecordStudio extends GetxService {
     final t = track(id);
     if (t == null) return;
     edit(() => t.fx = fx.copy());
+    unawaited(_syncEngine());
   }
 
   double effectiveVolume(MsTrack t) {
@@ -809,6 +866,16 @@ class RecordStudio extends GetxService {
   }
 
   void _onTick() {
+    final e = engine;
+    if (_nativeRoll && e != null) {
+      if (e.lost) {
+        problem.value = 'The audio device was disconnected. What was recorded until then is kept.';
+        unawaited(stopRecording());
+        return;
+      }
+      playhead.value = _playFrom - _countIn + max(0, e.position);
+      return;
+    }
     final at = _playFrom - _countIn + (_clock.elapsedMicroseconds * rate / 1e6).round();
     playhead.value = at;
     if (!recording.value && at > _playEnd + rate ~/ 2) {
@@ -827,6 +894,15 @@ class RecordStudio extends GetxService {
         _sl.setPan(h, t.pan);
       } catch (_) {}
     }
+    final e = engine;
+    if (e == null || !_engineOpen) return;
+    _nativeTracks.forEach((id, i) {
+      final t = track(id);
+      if (t == null) return;
+      final (l, r) = _gains(t);
+      e.songGain(i, l, r);
+    });
+    _applySlots();
   }
 
   Future<void> _stopVoices() async {
@@ -837,6 +913,11 @@ class RecordStudio extends GetxService {
     }
     _tick?.cancel();
     _clock.stop();
+    if (_nativeRoll) {
+      _nativeRoll = false;
+      engine?.songClear();
+      _nativeTracks.clear();
+    }
     final g = _group;
     _group = null;
     playing.value = false;
@@ -886,6 +967,19 @@ class RecordStudio extends GetxService {
   // ------------------------------------------------------------------ recording
 
   Future<void> refreshInputs() async {
+    final e = engine;
+    if (e != null) {
+      try {
+        final list = await e.inputs();
+        _inputList = list;
+        inputs.assignAll([for (final d in list) InputDevice(id: d.id, label: d.channels > 1 ? '${d.name} (${d.channels} inputs)' : d.name)]);
+        if (input.value != null && !list.any((d) => d.id == input.value!.id)) input.value = null;
+        _countChannels();
+      } catch (e, s) {
+        CrashLog.error(e, s, where: 'record studio inputs');
+      }
+      return;
+    }
     try {
       final list = await _rec.listInputDevices();
       inputs.assignAll(list);
@@ -893,45 +987,340 @@ class RecordStudio extends GetxService {
     } catch (_) {}
   }
 
-  /// Records onto the armed track (or the selected one) from the playhead, over the others.
+  void setInput(String? id) {
+    if (recording.value || _startingRec || measuring.value) return;
+    input.value = inputs.where((d) => d.id == id).firstOrNull;
+    _countChannels();
+    unawaited(_syncEngine());
+  }
+
+  void _countChannels() {
+    final id = input.value?.id;
+    final d = _inputList.where((d) => id == null ? d.isDefault : d.id == id).firstOrNull;
+    inputChannels.value = max(1, d?.channels ?? 1);
+    if (!canArmSeveral && armed.length > 1 && _recFiles.isEmpty) armed.removeRange(1, armed.length);
+  }
+
+  // ------------------------------------------------------------------ the native engine
+
+  List<MsInput> _inputList = const [];
+  bool _engineOpen = false;
+  String _openFor = '';
+  bool _nativeRoll = false;
+  final Map<String, int> _nativeTracks = {};
+  Timer? _meter;
+  Future<void> _engineJobs = Future.value();
+
+  /// Something that went wrong by itself, for the screen to show.
+  final RxnString problem = RxnString();
+
+  /// What this engine adds to the delay the sound card reports, in ms, for the input in use.
+  String get _latencyKey => 'rs_latency_${input.value?.id ?? 'default'}';
+  double get latencyMs => engine == null ? p.latencyMs : _box.read<num>(_latencyKey)?.toDouble() ?? 0;
+
+  (double, double) _gains(MsTrack t) {
+    final v = effectiveVolume(t), a = (t.pan.clamp(-1.0, 1.0) + 1) * pi / 4; // as SoLoud pans
+    return (v * cos(a), v * sin(a));
+  }
+
+  Future<void> setMonitor(bool on) async {
+    if (on && !await _rec.hasPermission()) throw 'Microphone access is needed to hear the input. Allow it in the system settings.';
+    monitor.value = on;
+    await _syncEngine();
+  }
+
+  /// Opens the engine when it is needed (recording, hearing the input), closes it when not, and
+  /// sets up the armed tracks' inputs. Calls run one after the other.
+  Future<void> _syncEngine({bool needed = false}) {
+    if (engine == null) return Future.value();
+    final job = _engineJobs.then((_) => _sync(needed));
+    _engineJobs = job.then((_) {}, onError: (Object e) {
+      if (needed) return; // the caller shows it
+      monitor.value = false;
+      problem.value = '$e';
+    });
+    return needed ? job : _engineJobs;
+  }
+
+  Future<void> _sync(bool needed) async {
+    final e = engine!;
+    final busyNow = _recFiles.isNotEmpty || measuring.value || _startingRec;
+    if (!needed && !busyNow && !(monitor.value && armed.isNotEmpty)) {
+      if (_engineOpen) {
+        _engineOpen = false;
+        _meter?.cancel();
+        levels.clear();
+        await e.close();
+      }
+      return;
+    }
+    final want = input.value?.id ?? '';
+    if (!_engineOpen || (_recFiles.isEmpty && (_openFor != want || e.lost))) {
+      _engineOpen = false;
+      final ch = await e.open(want);
+      _engineOpen = true;
+      _openFor = want;
+      inputChannels.value = ch;
+      _meter?.cancel();
+      _meter = Timer.periodic(const Duration(milliseconds: 50), (_) => _onMeter());
+    }
+    _applySlots();
+    for (var i = 0; i < MsProject.maxTracks; i++) {
+      e.slotFx(i, i < armed.length ? track(armed[i])?.fx : null);
+    }
+  }
+
+  /// Slot i of the engine is the i-th armed track.
+  void _applySlots() {
+    final e = engine;
+    if (e == null || !_engineOpen) return;
+    for (var i = 0; i < MsProject.maxTracks; i++) {
+      final t = i < armed.length ? track(armed[i]) : null;
+      if (t == null || measuring.value) {
+        e.slot(i, channel: measuring.value && i == 0 ? (t?.input ?? 0) : -1, monitor: false);
+        continue;
+      }
+      final (l, r) = _gains(t);
+      e.slot(i, channel: t.input < inputChannels.value ? t.input : 0, monitor: monitor.value, left: l, right: r);
+    }
+  }
+
+  void _onMeter() {
+    final e = engine;
+    if (e == null || !_engineOpen) return;
+    if (e.lost && _recFiles.isEmpty && !measuring.value) {
+      monitor.value = false;
+      problem.value = 'The audio device was disconnected.';
+      unawaited(_syncEngine());
+      return;
+    }
+    for (var i = 0; i < armed.length; i++) {
+      final a = e.level(i);
+      final v = a <= 0.001 ? 0.0 : (1 + 20 * log(a) / ln10 / 60).clamp(0.0, 1.0);
+      levels[armed[i]] = v;
+      if (recording.value && playhead.value >= recFrom.value) (livePeaks[armed[i]] ??= []).add(v);
+    }
+  }
+
+  Future<bool> _until(bool Function() done, {int ms = 4000}) async {
+    final w = Stopwatch()..start();
+    while (!done()) {
+      if (w.elapsedMilliseconds > ms) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 8));
+    }
+    return true;
+  }
+
+  Future<void> _recordNative(MsEngine e, List<MsTrack> tracks) async {
+    final stopping = _stopVoices();
+    final run = _playRun; // a stop meanwhile changes it: give up then
+    await stopping;
+    await _quietOthers();
+    if (!await _rec.hasPermission()) throw 'Microphone access is needed to record. Allow it in the system settings.';
+    if (run != _playRun) return;
+    _preparing = true;
+    busy.value = true;
+    final dir = await _dir();
+    var going = false;
+    try {
+      await _syncEngine(needed: true);
+      final mixed = await _mixTracks();
+      if (!await _until(() => e.ready || e.lost) || e.lost) throw 'The sound card did not start. Check the input and try again.';
+      if (run != _playRun) return;
+      final from = max(0, playhead.value);
+      final bars = p.countInBars;
+      final click = MsDsp.click(bpm: p.bpm, beatsPerBar: p.beatsPerBar, from: from, length: p.samplesPerBar, countInBars: bars, volume: p.clickVolume, clickOn: p.click);
+      e.songClear();
+      _nativeTracks.clear();
+      _countIn = click.length - p.samplesPerBar;
+      e.songClick(click, _countIn);
+      for (final t in p.tracks) {
+        final m = mixed[t.id];
+        if (m == null || m.length <= from) continue;
+        final (l, r) = _gains(t);
+        _nativeTracks[t.id] = e.songTrack(m, l, r);
+      }
+      for (final t in tracks) {
+        final path = '${dir.path}${Platform.pathSeparator}${DrumPattern.newId()}.wav';
+        _recFiles[t.id] = path;
+        if (!e.file(armed.indexOf(t.id), path)) throw e.error;
+      }
+      if (!e.record(true)) throw 'The recording could not start.';
+      going = true;
+      if (!await _until(() => e.written > 0 || e.lost) || e.lost) throw 'Nothing comes in from this input. Check it and try again.';
+      if (run != _playRun) return;
+      _playFrom = from;
+      recFrom.value = from;
+      livePeaks.clear();
+      _nativeRoll = true;
+      e.roll(from);
+      playhead.value = from - _countIn;
+      recording.value = true;
+      playing.value = true;
+      _tick?.cancel();
+      _tick = Timer.periodic(const Duration(milliseconds: 30), (_) => _onTick());
+    } finally {
+      if (!recording.value) {
+        e.record(false); // also closes files opened before a failure
+        if (going || _recFiles.isNotEmpty) e.songClear();
+        for (final f in _recFiles.values) {
+          try {
+            await File(f).delete();
+          } catch (_) {}
+        }
+        _recFiles.clear();
+        _nativeTracks.clear();
+      }
+      if (run == _playRun) {
+        _preparing = false;
+        busy.value = false;
+      }
+    }
+  }
+
+  Future<void> _stopNative(MsEngine e) async {
+    recording.value = false; // first: a second stop must not come in here
+    final rolled = e.position >= 0;
+    final lead = e.lead + (latencyMs * rate / 1000).round();
+    final ok = e.record(false);
+    final dropped = e.dropped;
+    final files = Map.of(_recFiles);
+    final from = recFrom.value;
+    await _stopVoices();
+    playhead.value = from;
+    try {
+      final done = <(MsTrack, MsTake, MsClip)>[];
+      for (final MapEntry(key: trackId, value: path) in files.entries) {
+        final t = track(trackId);
+        final mono = t == null || !rolled ? null : WavReader.mono(await File(path).readAsBytes());
+        final k0 = max(0, lead);
+        if (t == null || mono == null || mono.length - k0 < rate ~/ 10) {
+          await File(path).delete(); // stopped during the count-in
+          continue;
+        }
+        final id = DrumPattern.newId();
+        _audio[id] = mono;
+        peaks[id] = MsDsp.peaks(mono, per: peakEvery);
+        done.add((
+          t,
+          MsTake(id: id, name: _takeName(t), path: path, length: mono.length),
+          MsClip(id: DrumPattern.newId(), takeId: id, start: from, offset: k0, length: mono.length - k0, fadeIn: 64, fadeOut: 64),
+        ));
+      }
+      if (done.isNotEmpty) {
+        edit(() {
+          for (final (t, take, c) in done) {
+            p.takes.add(take);
+            _place(t, c);
+          }
+        });
+        selectedClip.value = done.first.$3.id;
+      }
+      if (!ok) {
+        problem.value = 'The disk could not save all of the recording. Is it full?';
+      } else if (dropped > 0) {
+        problem.value = 'The disk was too slow: ${(dropped / rate).toStringAsFixed(1)} s of the recording is missing.';
+      }
+    } catch (e, s) {
+      CrashLog.error(e, s, where: 'record studio takes');
+      problem.value = 'The recording could not be opened. Its files are kept.';
+    } finally {
+      _recFiles.clear();
+      livePeaks.clear();
+      unawaited(_syncEngine());
+    }
+  }
+
+  String _takeName(MsTrack t) => '${t.name} take ${p.takes.where((x) => x.name.startsWith('${t.name} take ')).length + 1}';
+
+  /// Plays a few pings out loud, finds them in the input and sets the latency from them. Returns
+  /// the ms set, or throws when they weren't heard.
+  Future<double> measureLatency() async {
+    final e = engine;
+    if (e == null || measuring.value || recording.value || _startingRec) throw 'Stop recording first.';
+    if (!await _rec.hasPermission()) throw 'Microphone access is needed. Allow it in the system settings.';
+    await _stopVoices();
+    await _quietOthers();
+    measuring.value = true;
+    final path = '${(await _dir()).path}${Platform.pathSeparator}latency_test.wav';
+    try {
+      await _syncEngine(needed: true);
+      if (!await _until(() => e.ready || e.lost) || e.lost) throw 'The sound card did not start.';
+      final ping = MsDsp.ping();
+      final at = [for (var i = 0; i < 5; i++) rate ~/ 4 + i * rate ~/ 2];
+      final out = Float32List(rate * 3);
+      for (final a in at) {
+        out.setAll(a, ping);
+      }
+      e.songClear();
+      e.songClick(out, out.length);
+      if (!e.file(0, path) || !e.record(true)) throw e.error;
+      if (!await _until(() => e.written > 0)) throw 'Nothing comes in from this input.';
+      e.roll(0);
+      if (!await _until(() => e.position >= out.length || e.lost, ms: 8000) || e.lost) throw 'The sound card stopped.';
+      final lead = e.lead - out.length; // where the pings' buffer starts in the file
+      e.record(false);
+      final mono = WavReader.mono(await File(path).readAsBytes()) ?? Float32List(0);
+      final d = await compute(MsDsp.findDelayJob, (mono, [for (final a in at) a + lead]));
+      if (d == null) throw 'The test sound was not heard. Turn the volume up, or hold a headphone to the microphone, and try again.';
+      setLatency(d * 1000 / rate);
+      return latencyMs;
+    } finally {
+      e.record(false);
+      e.songClear();
+      measuring.value = false;
+      try {
+        await File(path).delete();
+      } catch (_) {}
+      await _syncEngine();
+    }
+  }
+
+  // ------------------------------------------------------------------ starting and stopping
+
+  /// Records onto the armed tracks (or the selected one) from the playhead, over the others.
   Future<void> record() async {
     if (recording.value) return stopRecording();
-    if (_startingRec) return;
+    if (_startingRec || measuring.value || _recFiles.isNotEmpty) return; // still saving the last takes
     _startingRec = true;
     try {
       await _record();
     } finally {
       _startingRec = false;
+      if (!recording.value) unawaited(_syncEngine());
     }
   }
 
   Future<void> _record() async {
-    var t = track(armed.value) ?? track(selectedTrack.value);
+    var t = track(armed.firstOrNull) ?? track(selectedTrack.value);
     if (t == null) {
       addTrack();
       t = track(selectedTrack.value);
       if (t == null) return;
     }
-    armed.value = t.id;
+    if (armed.isEmpty) armed.add(t.id);
+    final e = engine;
+    if (e != null) return _recordNative(e, [for (final id in armed) ?track(id)]);
     await _stopVoices();
     await _quietOthers();
     if (!await _rec.hasPermission()) throw 'Microphone access is needed to record. Allow it in the system settings.';
-    _recPath = '${(await _dir()).path}${Platform.pathSeparator}${DrumPattern.newId()}.wav';
+    final path = '${(await _dir()).path}${Platform.pathSeparator}${DrumPattern.newId()}.wav';
     final from = max(0, playhead.value);
     await _rec.start(
       RecordConfig(encoder: AudioEncoder.wav, sampleRate: rate, numChannels: 1, device: input.value, autoGain: false, echoCancel: false, noiseSuppress: false),
-      path: _recPath!,
+      path: path,
     );
     _recWall = DateTime.now();
     _playWall = null;
-    _recTrack = t.id;
+    _recFiles[t.id] = path;
     recFrom.value = from;
     livePeaks.clear();
     recording.value = true;
+    final id = t.id;
     _amp = _rec.onAmplitudeChanged(const Duration(milliseconds: 50)).listen((a) {
       final v = ((a.current + 60) / 60).clamp(0.0, 1.0);
-      level.value = v;
-      if (playhead.value >= recFrom.value) livePeaks.add(v);
+      levels[id] = v;
+      if (playhead.value >= recFrom.value) (livePeaks[id] ??= []).add(v);
     });
     try {
       await play(from: from, countIn: p.countInBars > 0);
@@ -939,20 +1328,23 @@ class RecordStudio extends GetxService {
       await _rec.stop();
       await _amp?.cancel();
       recording.value = false;
-      _recTrack = null;
+      _recFiles.clear();
       rethrow;
     }
   }
 
   Future<void> stopRecording() async {
     if (!recording.value) return;
-    final path = await _rec.stop() ?? _recPath;
+    final e = engine;
+    if (e != null) return _stopNative(e);
+    final made = await _rec.stop();
     await _amp?.cancel();
     recording.value = false;
-    level.value = 0;
+    levels.clear();
     final from = recFrom.value;
-    final trackId = _recTrack, rolled = _playWall;
-    _recTrack = null;
+    final trackId = _recFiles.keys.firstOrNull, rolled = _playWall;
+    final path = made ?? _recFiles[trackId];
+    _recFiles.clear();
     await _stopVoices();
     playhead.value = from;
     final t = track(trackId);
@@ -967,14 +1359,12 @@ class RecordStudio extends GetxService {
       final lead = (rolled.difference(_recWall).inMicroseconds * rate / 1e6).round() + _countIn + (p.latencyMs * rate / 1000).round();
       final k0 = max(0, lead);
       if (mono.length - k0 < rate ~/ 10) return; // stopped during the count-in
-      final n = t.clips.length + 1;
-      final takeName = '${t.name} take ${p.takes.where((x) => x.name.startsWith(t.name)).length + 1}';
       final id = DrumPattern.newId();
       await File(path).rename('${(await _dir()).path}${Platform.pathSeparator}$id.wav');
       final newPath = '${(await _dir()).path}${Platform.pathSeparator}$id.wav';
       _audio[id] = mono;
       peaks[id] = MsDsp.peaks(mono, per: peakEvery);
-      final take = MsTake(id: id, name: n > 0 ? takeName : 'Take', path: newPath, length: mono.length);
+      final take = MsTake(id: id, name: _takeName(t), path: newPath, length: mono.length);
       final c = MsClip(id: DrumPattern.newId(), takeId: id, start: from, offset: k0, length: mono.length - k0, fadeIn: 64, fadeOut: 64);
       edit(() {
         p.takes.add(take);
@@ -991,6 +1381,8 @@ class RecordStudio extends GetxService {
   @override
   void onClose() {
     _stopVoices();
+    _meter?.cancel();
+    if (_engineOpen) engine?.close();
     _rec.dispose();
     super.onClose();
   }

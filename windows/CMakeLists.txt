@@ -115,3 +115,7 @@ install(FILES $<TARGET_FILE:qsvst3> DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMP
 # Live synth engine for Keys (native/qssynth): built with the app and installed next to it.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../native/qssynth" "${CMAKE_BINARY_DIR}/qssynth")
 install(FILES $<TARGET_FILE:qssynth> DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+
+# Recording engine for the Record Studio (native/qsrec): built with the app and installed next to it.
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../native/qsrec" "${CMAKE_BINARY_DIR}/qsrec")
+install(FILES $<TARGET_FILE:qsrec> DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)

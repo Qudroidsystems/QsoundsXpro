@@ -119,6 +119,7 @@ class MsTrack {
     this.pan = 0,
     this.mute = false,
     this.solo = false,
+    this.input = 0,
     KeysFx? fx,
     List<MsClip>? clips,
   })  : fx = fx ?? KeysFx(),
@@ -133,6 +134,9 @@ class MsTrack {
   double pan;
   bool mute;
   bool solo;
+
+  /// The channel of the input it records (from 0), on interfaces with several.
+  int input;
   KeysFx fx;
   final List<MsClip> clips;
 
@@ -144,6 +148,7 @@ class MsTrack {
         'pan': pan,
         'mute': mute,
         'solo': solo,
+        'input': input,
         'fx': fx.toJson(),
         'clips': [for (final c in clips) c.toJson()],
       };
@@ -156,6 +161,7 @@ class MsTrack {
         pan: ((j['pan'] as num?)?.toDouble() ?? 0).clamp(-1, 1).toDouble(),
         mute: j['mute'] == true,
         solo: j['solo'] == true,
+        input: ((j['input'] as num?)?.toInt() ?? 0).clamp(0, 63),
         fx: j['fx'] is Map ? KeysFx.fromJson(j['fx'] as Map) : null,
         clips: [for (final c in (j['clips'] as List? ?? const [])) if (c is Map) MsClip.fromJson(c)],
       );

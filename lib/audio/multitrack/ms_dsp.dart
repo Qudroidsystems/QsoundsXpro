@@ -174,6 +174,53 @@ class MsDsp {
     return b;
   }
 
+  // ------------------------------------------------------------------ measuring the delay
+
+  /// A short rising tone, easy to find again in a recording.
+  static Float32List ping() {
+    final n = (0.02 * rate).round();
+    return Float32List.fromList([
+      for (var i = 0; i < n; i++) sin(2 * pi * (1000 * i / rate + 2500 * i * i / (n * rate))) * sin(pi * i / n) * 0.6,
+    ]);
+  }
+
+  /// Job for `compute`: (recording, where each [ping] would be without any delay) → the delay in
+  /// samples, or null when the pings weren't clearly heard.
+  static int? findDelayJob((Float32List, List<int>) job) {
+    final (rec, at) = job;
+    final tone = ping();
+    const back = rate ~/ 50, ahead = rate * 2 ~/ 5;
+    final found = <int>[];
+    for (final t in at) {
+      var best = 0.0, where = 0;
+      for (var d = -back; d < ahead; d++) {
+        final s = t + d;
+        if (s < 0 || s + tone.length > rec.length) continue;
+        var dot = 0.0, e = 1e-6;
+        for (var i = 0; i < tone.length; i += 2) {
+          final v = rec[s + i];
+          dot += v * tone[i];
+          e += v * v;
+        }
+        final score = dot.abs() / sqrt(e);
+        if (score > best) {
+          best = score;
+          where = d;
+        }
+      }
+      var norm = 0.0;
+      for (var i = 0; i < tone.length; i += 2) {
+        norm += tone[i] * tone[i];
+      }
+      if (best / sqrt(norm) > 0.35) found.add(where);
+    }
+    if (found.length < 3) return null;
+    found.sort();
+    final mid = found[found.length ~/ 2];
+    final agree = found.where((d) => (d - mid).abs() < rate ~/ 500).length;
+    return agree * 2 > at.length ? mid : null;
+  }
+
   // ------------------------------------------------------------------ mixdown
 
   /// Job for `compute`: (tracks' processed audio, their volume, pan, master) → interleaved

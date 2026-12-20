@@ -43,6 +43,9 @@ class KeysLayer {
   bool loading = false;
   String? problem;
 
+  /// Counts the loads started, so one overtaken by a newer choice is dropped.
+  int loadTurn = 0;
+
   String get label {
     if (sound.startsWith('synth:') && Get.isRegistered<KeysService>()) {
       final p = KeysService.to.synthPatch(sound.substring(6));
@@ -119,7 +122,16 @@ class KeysService extends GetxService {
   /// Synth patches: the factory ones, then the player's own.
   final RxList<SynthPatch> synthPatches = <SynthPatch>[].obs;
 
+  /// Ids of the starred synth patches.
+  final RxSet<String> synthFavourites = <String>{}.obs;
+
+  void toggleSynthFavourite(String id) {
+    synthFavourites.contains(id) ? synthFavourites.remove(id) : synthFavourites.add(id);
+    _box.write('keys_synth_favs', synthFavourites.toList());
+  }
+
   Future<KeysService> start() async {
+    synthFavourites.assignAll([for (final id in _box.read<List>('keys_synth_favs') ?? const []) '$id']);
     synthPatches.assignAll([
       ...SynthPatch.factoryPatches,
       for (final j in _box.read<List>('keys_synth') ?? const []) if (j is Map) SynthPatch.fromJson(j),
@@ -146,6 +158,8 @@ class KeysService extends GetxService {
   }
 
   Future<void> _load(KeysLayer l) async {
+    // Another sound may be chosen before this one is ready: only the last one stays.
+    final turn = ++l.loadTurn;
     l.loading = true;
     l.problem = null;
     version.value++;
@@ -153,16 +167,21 @@ class KeysService extends GetxService {
     l.instrument = null;
     try {
       if (old != null) await old.dispose();
-      l.instrument = await _make(l.sound);
-      l.instrument!.volume = l.volume;
-      if (l.preset != null) await l.instrument!.choosePreset(l.preset!);
-      if (!l.fx.isEmpty) await l.instrument!.setEffects(l.fx);
+      if (turn != l.loadTurn) return;
+      final made = await _make(l.sound);
+      if (turn != l.loadTurn) return await made.dispose();
+      l.instrument = made;
+      made.volume = l.volume;
+      if (l.preset != null) await made.choosePreset(l.preset!);
+      if (turn == l.loadTurn && !l.fx.isEmpty) await made.setEffects(l.fx);
     } catch (e, s) {
-      l.problem = '$e';
+      if (turn == l.loadTurn) l.problem = '$e';
       CrashLog.error(e, s, where: 'keys load ${l.sound}');
     } finally {
-      l.loading = false;
-      version.value++;
+      if (turn == l.loadTurn) {
+        l.loading = false;
+        version.value++;
+      }
     }
   }
 
@@ -235,6 +254,7 @@ class KeysService extends GetxService {
   Future<void> removeLayer(int index) async {
     if (index < 0 || index >= layers.length) return;
     final l = layers.removeAt(index);
+    l.loadTurn++; // a sound still loading for it is dropped
     _save();
     await l.instrument?.dispose();
   }
@@ -305,7 +325,6 @@ class KeysService extends GetxService {
   /// A new plain patch (or a copy of [from]), saved with the player's patches.
   SynthPatch newSynth({SynthPatch? from}) {
     final p = from == null ? SynthPatch.init(_newId()) : from.copyWith(id: _newId(), name: '${from.name} copy');
-    p.category = 'Mine';
     synthPatches.add(p);
     _saveSynths();
     return p;
@@ -315,6 +334,7 @@ class KeysService extends GetxService {
     final p = synthPatch(id);
     if (p == null || p.factory) return;
     synthPatches.remove(p);
+    if (synthFavourites.contains(id)) toggleSynthFavourite(id);
     _saveSynths();
   }
 
@@ -327,7 +347,7 @@ class KeysService extends GetxService {
     final p = synthPatch(l.sound.substring(6));
     if (p == null) return null;
     if (!p.factory) return p;
-    final mine = p.copyWith(id: _newId(), name: '${p.name} (mine)')..category = 'Mine';
+    final mine = p.copyWith(id: _newId(), name: '${p.name} (mine)');
     mine.fx = l.fx.copy();
     synthPatches.add(mine);
     for (final x in layers.where((x) => x.sound == l.sound && x == l)) {

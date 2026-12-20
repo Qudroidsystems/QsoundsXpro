@@ -151,6 +151,14 @@ class _SynthPanelState extends State<SynthPanel> {
             QsToast.show('Filter and effects kept in “${_patch?.name}”', icon: Icons.check, seconds: 2);
           }),
         ]),
+        if (!p.factory) ...[
+          const SizedBox(height: 8),
+          Row(children: [
+            Text('Category', style: Qs.small),
+            const SizedBox(width: 10),
+            SizedBox(width: 130, child: _dropdown(SynthPatch.categories, SynthPatch.categories.indexOf(p.group), (i) => _edit((p) => p.category = SynthPatch.categories[i]))),
+          ]),
+        ],
         const SizedBox(height: 8),
         Row(children: [
           Transform.scale(

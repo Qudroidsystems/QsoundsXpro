@@ -134,7 +134,7 @@ class SynthPatch {
   SynthPatch({
     required this.id,
     required this.name,
-    this.category = 'Mine',
+    this.category = 'Other',
     List<SynthOsc>? oscs,
     this.subLevel = 0,
     this.noiseLevel = 0,
@@ -185,6 +185,27 @@ class SynthPatch {
   SynthPatch? sceneB;
   int sceneMode;
   int splitNote;
+
+  static const categories = ['Bass', 'Leads', 'Pads', 'Plucks & keys', 'Effects', 'Other'];
+
+  /// Its category in the browser (older patches of the player's were saved as "Mine").
+  String get group => categories.contains(category) ? category : 'Other';
+
+  /// The waves heard in it, scene B's too.
+  Set<String> get waves => {
+        for (final p in [this, if (liveOn && hasSceneB) sceneB!])
+          for (final o in p.oscs) if (o.on && o.level > 0) o.wave.label,
+      };
+
+  /// Whether every word of [query] is in its name, category, waves, wavetable names, or "live",
+  /// "factory", "mine".
+  bool matches(String query) {
+    final text = [
+      name, group, ...waves, if (liveOn) 'live', factory ? 'factory' : 'mine',
+      for (final o in oscs) if (o.on && o.wave == SynthWave.wavetable) o.table ?? '',
+    ].join(' ').toLowerCase();
+    return query.toLowerCase().split(RegExp(r'\s+')).every(text.contains);
+  }
 
   static const sceneModes = ['Single', 'Split', 'Layer', 'Dual'];
 
@@ -242,7 +263,7 @@ class SynthPatch {
     return SynthPatch(
       id: '${j['id']}',
       name: '${j['name'] ?? 'Synth'}',
-      category: '${j['category'] ?? 'Mine'}',
+      category: '${j['category'] ?? 'Other'}',
       oscs: list.take(3).toList(),
       subLevel: n('sub', 0, 0, 1),
       noiseLevel: n('noise', 0, 0, 1),

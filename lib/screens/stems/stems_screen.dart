@@ -619,8 +619,7 @@ class _TopBar extends StatelessWidget {
               case 'sep2':
                 onSeparate?.call(2);
               case 'delete':
-                await p.unload();
-                await StemsService.to.delete(s!);
+                if (await confirmDeleteSong(context, s!)) await StemsService.to.delete(s);
             }
           },
           itemBuilder: (c) => [
@@ -697,6 +696,27 @@ class _StemControls extends StatelessWidget {
   }
 }
 
+/// Asks before a song (its stems and its copy of the file) is removed from this device and,
+/// when it was separated there, from the Qsounds server.
+Future<bool> confirmDeleteSong(BuildContext context, Song song) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: Qs.raised,
+        title: Text('Delete "${song.title}"?', style: TextStyle(color: Qs.text)),
+        content: Text(
+          'Its stems and the copy of the song kept by Qsounds are removed${song.serverId != null ? ', on this device and on the server' : ''}. '
+          'The file you imported it from is not touched.',
+          style: TextStyle(color: Qs.muted),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(c, true), child: Text('Delete', style: TextStyle(color: Qs.red))),
+        ],
+      ),
+    ) ==
+    true;
+
 class _SongTile extends StatelessWidget {
   const _SongTile({required this.song, required this.current, required this.onOpen});
 
@@ -733,6 +753,15 @@ class _SongTile extends StatelessWidget {
                 Text(song.title, overflow: TextOverflow.ellipsis, style: Qs.body),
                 Text(sub, overflow: TextOverflow.ellipsis, style: Qs.small),
               ]),
+            ),
+            Tooltip(
+              message: 'Delete this song',
+              child: QsPressable(
+                onTap: () async {
+                  if (await confirmDeleteSong(context, song)) await StemsService.to.delete(song);
+                },
+                child: Padding(padding: EdgeInsets.all(4), child: Icon(Icons.delete_outline, size: 18, color: Qs.muted)),
+              ),
             ),
           ]),
         ),

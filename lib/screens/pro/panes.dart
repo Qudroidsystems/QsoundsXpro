@@ -15,6 +15,7 @@ import '../../data/grooves.dart';
 import '../../data/song.dart';
 import '../../services/library_service.dart';
 import '../../services/stems_service.dart';
+import '../stems/stems_screen.dart' show confirmDeleteSong;
 import '../../services/sync_service.dart';
 import '../../ui/dock.dart';
 import '../../ui/tokens.dart';
@@ -1114,6 +1115,15 @@ class _BrowserPaneState extends State<BrowserPane> {
                           leading: Icon(s.status == 'failed' ? Icons.error_outline : (s.separating || !s.ready ? Icons.hourglass_top : Icons.call_split),
                               size: 15, color: s.status == 'failed' ? Qs.red : (s.separating || !s.ready ? Qs.muted : Qs.orange)),
                           onTap: s.ready ? () => _openSong(s) : null,
+                          trailing: Tooltip(
+                            message: 'Delete this song',
+                            child: GestureDetector(
+                              onTap: () async {
+                                if (await confirmDeleteSong(context, s)) await StemsService.to.delete(s);
+                              },
+                              child: Icon(Icons.close_rounded, size: 13, color: Qs.faint),
+                            ),
+                          ),
                         ),
                       );
                     },

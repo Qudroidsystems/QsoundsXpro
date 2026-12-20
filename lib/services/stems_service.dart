@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_soloud/flutter_soloud.dart';
 import 'package:get/get.dart';
+import 'package:get_storage/get_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../audio/chord_id.dart';
@@ -34,8 +35,19 @@ class StemsService extends GetxService {
 
   Future<StemsService> start() async {
     songs.assignAll(await LocalDb.instance.songs());
+    // A separation on this computer cut off when the app closed: start it again by itself.
+    final pending = _pending();
+    for (final x in songs.where((x) => x.status == 'processing' && x.serverId == null && pending.containsKey(x.id)).toList()) {
+      x.message = 'Starting the separation again (the app was closed)…';
+      Future<void>.delayed(const Duration(seconds: 3), () async {
+        await _removeParts(x);
+        try {
+          await separateHere(x, stemCount: pending[x.id]!);
+        } catch (_) {} // shown on the song
+      });
+    }
     // An upload cut off when the app closed: the song is still here, separate it again from its menu.
-    for (final x in songs.where((x) => x.status == 'uploading' || (x.status == 'processing' && x.serverId == null))) {
+    for (final x in songs.where((x) => x.status == 'uploading' || (x.status == 'processing' && x.serverId == null && !pending.containsKey(x.id)))) {
       x.message = 'Not separated · the ${x.status == 'uploading' ? 'upload' : 'separation'} was interrupted';
       x.status = 'failed';
       await LocalDb.instance.saveSong(x);
@@ -99,6 +111,21 @@ class StemsService extends GetxService {
 
   bool separatingHere(Song s) => _cancels.containsKey(s.id);
 
+  /// Separations on this computer that have started and not ended (song id → stem count), kept
+  /// on the device so one cut off by closing the app starts again when it opens.
+  static final _box = GetStorage();
+  static Map<String, int> _pending() =>
+      {for (final e in (_box.read<Map>('local_separations') ?? const {}).entries) '${e.key}': (e.value as num).toInt()};
+  static void _setPending(String id, int? stems) {
+    final m = _pending();
+    if (stems == null) {
+      m.remove(id);
+    } else {
+      m[id] = stems;
+    }
+    _box.write('local_separations', m);
+  }
+
   /// Splits a song (only its mix so far) into [stemCount] stems (2, 4 or 6) on this computer:
   /// the model for that count is downloaded the first time it is needed. The song plays as its mix meanwhile; the stems replace it when they are done.
   Future<void> separateHere(Song song, {int stemCount = 4}) async {
@@ -106,17 +133,28 @@ class StemsService extends GetxService {
     final cancel = Completer<void>();
     _cancels[song.id] = cancel;
     _askedFor[song.id] = stemCount;
+    _setPending(song.id, stemCount);
     song.serverId = null; // an earlier try on the server is over: don't ask it about this one
     final source = song.stems.first.path;
     song.status = 'processing';
     song.message = 'Getting the separator ready…';
     await _save(song);
     var last = -1;
-    void tell(String what, double p) {
+    Stopwatch? clock;
+    void tell(String what, double p, {bool eta = false}) {
       final pc = (p * 100).floor();
       if (pc == last) return;
       last = pc;
-      song.message = '$what $pc%';
+      var left = '';
+      if (eta) {
+        clock ??= Stopwatch()..start();
+        final s = clock!.elapsed.inSeconds;
+        if (p > 0.08 && s > 10) {
+          final rest = (s / p * (1 - p)).round();
+          left = rest < 60 ? ' · under a minute left' : ' · about ${(rest / 60).ceil()} min left';
+        }
+      }
+      song.message = '$what $pc%$left';
       songs.refresh();
     }
 
@@ -140,7 +178,7 @@ class StemsService extends GetxService {
         stems: stemCount,
         modelSources: sep.sources,
         cancel: cancel,
-        onProgress: (p) => tell('Separating on this computer ·', p),
+        onProgress: (p) => tell('Separating on this computer ·', p, eta: true),
       );
       song.stems
         ..clear()
@@ -163,6 +201,7 @@ class StemsService extends GetxService {
       rethrow;
     } finally {
       _cancels.remove(song.id);
+      _setPending(song.id, null);
     }
   }
 
@@ -439,6 +478,7 @@ class StemsService extends GetxService {
   Future<void> delete(Song s) async {
     _deleted.add(s.id);
     cancelHere(s);
+    if (StemPlayer.to.song.value?.id == s.id) await StemPlayer.to.unload();
     await LocalDb.instance.deleteSong(s.id);
     songs.removeWhere((x) => x.id == s.id);
     try {

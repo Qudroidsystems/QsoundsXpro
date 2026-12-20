@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:get/get.dart';
@@ -24,6 +25,7 @@ class QsSynthLib {
         _midi = l.lookupFunction<Void Function(Int32, Int32, Int32, Int32), void Function(int, int, int, int)>('qs_synth_midi'),
         _allOff = l.lookupFunction<Void Function(Int32), void Function(int)>('qs_synth_all_notes_off'),
         _error = l.lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>('qs_synth_error'),
+        _renderAudio = l.lookupFunction<Void Function(Int32, Pointer<Float>, Int32), void Function(int, Pointer<Float>, int)>('qs_synth_render'),
         _steps = _optional(() => l.lookupFunction<Void Function(Int32, Int32, Pointer<Float>, Int32), void Function(int, int, Pointer<Float>, int)>('qs_synth_lfo_steps')),
         _wavetable = _optional(() => l.lookupFunction<Void Function(Int32, Int32, Pointer<Float>, Int32), void Function(int, int, Pointer<Float>, int)>('qs_synth_wavetable'));
 
@@ -46,6 +48,7 @@ class QsSynthLib {
   final void Function(int, int, int, int) _midi;
   final void Function(int) _allOff;
   final Pointer<Utf8> Function() _error;
+  final void Function(int, Pointer<Float>, int) _renderAudio;
   final void Function(int, int, Pointer<Float>, int)? _steps, _wavetable;
 
   /// Whether this build of the library plays the player's own wavetables.
@@ -133,6 +136,40 @@ class LiveSynthInstrument extends KeysInstrument {
     return i;
   }
 
+  /// [p] playing [notes] for [held] seconds and ringing on for [tail], as interleaved stereo at
+  /// 48 kHz, without the sound card. For checks: only before anything has played live.
+  static Float32List offline(SynthPatch p, List<int> notes, {double held = 1, double tail = 0, int velocity = 100}) {
+    final lib = QsSynthLib.instance!;
+    if (QsSynthLib._started) throw StateError('The sound card is open');
+    final i = LiveSynthInstrument._(lib, lib._create(48000), p.name)
+      .._offline = true
+      .._layerVolume = 1
+      ..apply(p);
+    final on = (held * 48000).round(), n = on + (tail * 48000).round();
+    final out = Float32List(n * 2);
+    final buf = malloc<Float>(512);
+    for (final note in notes) {
+      i.noteOn(note, velocity);
+    }
+    for (var at = 0; at < n;) {
+      if (at == on) notes.forEach(i.noteOff);
+      final len = [256, n - at, if (at < on) on - at].reduce((a, b) => a < b ? a : b);
+      for (final e in i._engines) {
+        lib._renderAudio(e.id, buf, len);
+        for (var k = 0; k < len * 2; k++) {
+          out[at * 2 + k] += buf[k];
+        }
+      }
+      at += len;
+    }
+    malloc.free(buf);
+    for (final e in i._engines) {
+      lib._destroy(e.id);
+    }
+    i._gone = true;
+    return out;
+  }
+
   final QsSynthLib _lib;
 
   /// Scene A, and scene B while the patch uses it; [_e] is the one being set up.
@@ -140,7 +177,7 @@ class LiveSynthInstrument extends KeysInstrument {
   _Engine? _b;
   late _Engine _e;
   int _mode = 0, _split = 60;
-  bool _gone = false;
+  bool _gone = false, _offline = false;
 
   @override
   final String name;
@@ -184,7 +221,7 @@ class LiveSynthInstrument extends KeysInstrument {
     _e = _a;
     _applyOne(p);
     if (p.hasSceneB) {
-      _e = _b ??= _Engine(_lib.create());
+      _e = _b ??= _Engine(_offline ? _lib._create(48000) : _lib.create());
       _applyOne(p.sceneB!);
     } else if (_b != null) {
       final gone = _b!;

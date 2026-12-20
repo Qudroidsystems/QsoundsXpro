@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'factory_live.dart';
 import 'keys_fx.dart';
 
 /// An oscillator's waveform.
@@ -339,9 +340,9 @@ class SynthPatch {
       SynthOsc(on: false),
     ], attack: 0.001, decay: 0.2, sustain: 0.6, release: 0.05, fx: KeysFx(crushOn: true, crushRate: 11000, crushBits: 6)),
     SynthPatch(id: 'f_string', name: 'Plucked String', category: 'Plucks & keys', factory: true, oscs: [
-      SynthOsc(wave: SynthWave.string, shape: 0.68, unison: 2, spread: 3),
+      SynthOsc(wave: SynthWave.string, shape: 0.68, unison: 2, spread: 3, level: 1),
       SynthOsc(on: false),
-    ], attack: 0.001, decay: 4, sustain: 1, release: 0.35, liveOn: true, live: LiveSettings(filterOn: false, reverbMix: 0.16, reverbSize: 0.5)),
+    ], attack: 0.001, decay: 4, sustain: 1, release: 0.35, liveOn: true, live: LiveSettings(filterOn: false, drive: 0.15, reverbMix: 0.16, reverbSize: 0.5)),
     SynthPatch(id: 'f_tape_harp', name: 'Tape Harp', category: 'Plucks & keys', factory: true, oscs: [
       SynthOsc(wave: SynthWave.string, shape: 0.85, unison: 2, spread: 5),
       SynthOsc(wave: SynthWave.sine, octave: 1, level: 0.12),
@@ -350,6 +351,7 @@ class SynthPatch {
       SynthOsc(wave: SynthWave.saw, shape: 0.75, unison: 3, spread: 9),
       SynthOsc(wave: SynthWave.square, shape: 0.3, octave: -1, level: 0.3),
     ], attack: 0.01, decay: 0.5, sustain: 0.9, release: 0.3, liveOn: true, live: LiveSettings(filterType: 5, cutoff: 2600, resonance: 0.25, mono: true, glide: 0.08, lfos: [LiveLfo(rate: 5.4, delay: 0.35, fade: 0.8)], mods: [LiveMod(source: 1, destination: 1, amount: 0.015)], delayTime: 0.375, delayFeedback: 0.3, delayMix: 0.18, reverbMix: 0.15)),
+    ...liveFactoryPatches(),
   ];
 }
 
@@ -468,6 +470,32 @@ class LiveSettings {
 
   /// The effects rack: four slots played in order, before the delay and reverb.
   final List<LiveFx> rack;
+
+  /// The nearest filter and effects a layer has without the live engine (see KeysFx).
+  KeysFx asFx() {
+    // The first filter that has a match there; the others leave the sound open.
+    const types = {0: 0, 1: 0, 5: 0, 2: 1, 6: 1, 3: 2};
+    final second = f2On && !(filterOn && types.containsKey(filterType));
+    final type = second ? types[f2Type] : (filterOn ? types[filterType] : null);
+    final env = second ? f2Env : filterEnv;
+    return KeysFx(
+      filterOn: type != null,
+      filterType: type ?? 0,
+      cutoff: (second ? f2Cutoff : cutoff).clamp(40, 16000).toDouble(),
+      resonance: 0.7 + (second ? f2Resonance : resonance) * 7,
+      keyTrack: second ? f2KeyTrack : keyTrack,
+      envAmount: (env / 4).clamp(-1, 1).toDouble(),
+      envDecay: modD.clamp(0.02, 4).toDouble(),
+      delayOn: delayMix > 0,
+      delayTime: delayTime,
+      delayFeedback: delayFeedback.clamp(0, 0.9).toDouble(),
+      delayMix: delayMix,
+      reverbOn: reverbMix > 0,
+      reverbSize: reverbSize,
+      reverbDamp: reverbDamp,
+      reverbMix: reverbMix,
+    );
+  }
 
   static const filterTypes = ['LP 12', 'LP 24', 'HP', 'BP', 'Notch', 'Ladder', 'HP 24', 'Comb +', 'Comb −', 'Vowel'];
   static const fmRoutes = ['Off', '2 › 1', '3 › 2 › 1', '2 + 3 › 1'];

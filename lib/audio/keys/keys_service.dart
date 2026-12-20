@@ -244,7 +244,11 @@ class KeysService extends GetxService {
       layers[index].preset = null;
     }
     // A synth patch brings its own filter and effects.
-    if (sound.startsWith('synth:')) layers[index].fx = synthPatch(sound.substring(6))?.fx.copy() ?? layers[index].fx;
+    if (sound.startsWith('synth:')) {
+      final p = synthPatch(sound.substring(6));
+      // Without the live engine, a patch made for it keeps at least its filter, delay and reverb.
+      if (p != null) layers[index].fx = p.liveOn && p.fx.isEmpty && !QsSynthLib.available ? p.live.asFx() : p.fx.copy();
+    }
     _save();
     await _load(layers[index]);
   }

@@ -54,6 +54,7 @@ Effects and synth (built in, every device):
   noise and an envelope; factory and own patches. Rendered into notes, so it works everywhere
   (`lib/audio/keys/synth_engine.dart`). The patch browser searches by name, category and wave, and
   keeps favourites (`lib/screens/keys/patch_browser.dart`).
+  The factory patches made for the live engine are in `lib/audio/keys/factory_live.dart`.
 - **Live engine** (Mac, Windows): a synth patch's "Live engine" switch plays it with `native/qssynth`
   (our own C++ DSP, miniaudio): a filter on every note, mod envelope, 2 LFOs, an 8-slot mod matrix,
   glide/mono, MPE and Scala (.scl) microtuning, delay and reverb.

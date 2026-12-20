@@ -25,7 +25,7 @@ void main() {
   KeysService service() {
     Get.reset();
     final k = Get.put(KeysService());
-    k.synthPatches.assignAll(SynthPatch.factoryPatches);
+    k.synthPatches.assignAll(SynthPatch.factoryPatches.take(16)); // a short list to count
     k.synthFavourites.clear();
     return k;
   }

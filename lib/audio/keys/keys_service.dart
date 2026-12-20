@@ -1,5 +1,6 @@
 import 'macros.dart';
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart' show Icons;
 import 'package:get/get.dart';
@@ -15,6 +16,7 @@ import 'keys_fx.dart';
 import 'plugin_host.dart';
 import 'sampler.dart';
 import 'soundfont.dart';
+import 'patch_file.dart';
 import 'synth_engine.dart';
 import 'synth_patch.dart';
 
@@ -334,10 +336,31 @@ class KeysService extends GetxService {
     return p;
   }
 
+  /// Adds the patch in a patch file to the player's own. Throws a message when it isn't one.
+  Future<SynthPatch> importSynth(Uint8List bytes) async {
+    final p = await PatchFile.decode(bytes, _newId());
+    synthPatches.add(p);
+    _saveSynths();
+    return p;
+  }
+
+  final synthHistory = PatchHistory();
+
+  /// Takes back (or, with [redo], brings back) the last change to one of the player's patches.
+  void undoSynth(String id, {bool redo = false}) {
+    final at = synthPatches.indexWhere((p) => p.id == id);
+    if (at < 0 || synthPatches[at].factory) return;
+    final p = redo ? synthHistory.redo(synthPatches[at]) : synthHistory.undo(synthPatches[at]);
+    if (p == null) return;
+    synthPatches[at] = p;
+    updateSynth(p);
+  }
+
   void deleteSynth(String id) {
     final p = synthPatch(id);
     if (p == null || p.factory) return;
     synthPatches.remove(p);
+    synthHistory.forget(id);
     if (synthFavourites.contains(id)) toggleSynthFavourite(id);
     _saveSynths();
   }

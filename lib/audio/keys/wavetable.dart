@@ -150,10 +150,15 @@ class WavetableLibrary {
   /// Copies a file into the library and returns its name there. Throws a message when it isn't a wavetable.
   Future<String> add(String path) async {
     if (await File(path).length() > 64 << 20) throw 'This file is too big to be a wavetable.';
-    final bytes = await File(path).readAsBytes();
+    return addBytes(_name(path), await File(path).readAsBytes());
+  }
+
+  /// The same for a file's contents, as [name].
+  Future<String> addBytes(String name, Uint8List bytes) async {
+    final base = _name(name).replaceAll(RegExp(r'[:*?"<>|\x00-\x1f]'), '_'), dot = base.lastIndexOf('.');
+    if (!_isTable(base)) throw 'This is not a wavetable: choose a WAV or Surge .wt file.';
     final table = await Isolate.run(() => Wavetable.parse(bytes));
     final dir = await _folder();
-    final base = _name(path), dot = base.lastIndexOf('.');
     for (var n = 1;; n++) {
       final name = n == 1 ? base : '${base.substring(0, dot)} $n${base.substring(dot)}';
       final f = File('${dir.path}${Platform.pathSeparator}$name');
@@ -175,6 +180,12 @@ class WavetableLibrary {
       await refresh();
       return name;
     }
+  }
+
+  /// The file [file] itself, or null when it is missing.
+  Future<Uint8List?> bytes(String file) async {
+    final f = File('${(await _folder()).path}${Platform.pathSeparator}${_name(file)}');
+    return await f.exists() ? await f.readAsBytes() : null;
   }
 
   /// The table in [file], or null when it is missing or can't be read.

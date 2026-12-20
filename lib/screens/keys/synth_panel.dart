@@ -8,6 +8,7 @@ import 'dart:io';
 import '../../audio/keys/keys_service.dart';
 import '../../audio/keys/live_synth.dart';
 import '../../audio/keys/macros.dart';
+import '../../audio/keys/patch_file.dart';
 import '../../audio/keys/tuning.dart';
 import '../../audio/keys/wavetable.dart';
 import '../../controllers/player.dart';
@@ -102,12 +103,32 @@ class _SynthPanelState extends State<SynthPanel> {
     final wasFactory = _patch?.factory ?? false;
     final p = _k.editableSynth(widget.layer);
     if (p == null) return;
+    _k.synthHistory.before(p);
     edit(p);
     _k.updateSynth(p);
     setState(() {});
     if (wasFactory) {
       _name.text = p.name;
       QsToast.show('Saved as “${p.name}” in your synth patches', icon: Icons.graphic_eq, seconds: 2);
+    }
+  }
+
+  void _undo({bool redo = false}) {
+    final id = _patch?.id;
+    if (id == null) return;
+    _k.undoSynth(id, redo: redo);
+    _name.text = _patch?.name ?? '';
+    if (_patch?.sceneB == null) _scene = 0;
+    setState(() {});
+  }
+
+  /// Saves the patch as a file, its wavetables inside.
+  Future<void> _saveFile(SynthPatch p) async {
+    try {
+      final path = await FileChooser.save(name: PatchFile.fileName(p), bytes: await PatchFile.encode(p), prompt: 'Save this patch as a file');
+      if (path != null) QsToast.show('“${p.name}” saved as a file', icon: Icons.check, seconds: 2);
+    } catch (e) {
+      QsToast.error(e);
     }
   }
 
@@ -151,14 +172,18 @@ class _SynthPanelState extends State<SynthPanel> {
             QsToast.show('Filter and effects kept in “${_patch?.name}”', icon: Icons.check, seconds: 2);
           }),
         ]),
-        if (!p.factory) ...[
-          const SizedBox(height: 8),
-          Row(children: [
+        const SizedBox(height: 8),
+        Row(children: [
+          if (!p.factory) ...[
             Text('Category', style: Qs.small),
             const SizedBox(width: 10),
             SizedBox(width: 130, child: _dropdown(SynthPatch.categories, SynthPatch.categories.indexOf(p.group), (i) => _edit((p) => p.category = SynthPatch.categories[i]))),
-          ]),
-        ],
+          ],
+          const Spacer(),
+          QsIconButton(Icons.undo, size: 28, iconSize: 15, tooltip: 'Undo the last change', onPressed: _k.synthHistory.canUndo(p.id) ? _undo : null),
+          QsIconButton(Icons.redo, size: 28, iconSize: 15, tooltip: 'Redo', onPressed: _k.synthHistory.canRedo(p.id) ? () => _undo(redo: true) : null),
+          QsIconButton(Icons.save_alt, size: 28, iconSize: 15, tooltip: 'Save this patch as a file', onPressed: () => _saveFile(p)),
+        ]),
         const SizedBox(height: 8),
         Row(children: [
           Transform.scale(

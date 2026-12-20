@@ -1,8 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
 import '../../audio/keys/keys_service.dart';
+import '../../audio/keys/patch_file.dart';
 import '../../audio/keys/synth_patch.dart';
+import '../../services/file_chooser.dart';
 import '../../ui/toast.dart';
 import '../../ui/tokens.dart';
 import '../../ui/widgets.dart';
@@ -51,6 +55,28 @@ class _PatchBrowserState extends State<PatchBrowser> {
     widget.onPick(list[at < 0 ? (by > 0 ? 0 : list.length - 1) : (at + by) % list.length]);
   }
 
+  /// Adds patch files to the player's patches and plays the first.
+  Future<void> _load() async {
+    final paths = await FileChooser.pickPaths(extensions: const [PatchFile.extension], prompt: 'Choose Qsounds patch files');
+    SynthPatch? first;
+    Object? problem;
+    for (final path in paths) {
+      try {
+        if (await File(path).length() > 100 << 20) throw 'This file is too big to be a patch.';
+        final p = await _k.importSynth(await File(path).readAsBytes());
+        first ??= p;
+      } catch (e) {
+        problem = e;
+      }
+    }
+    if (!mounted) return;
+    if (first != null) {
+      setState(() => _show = _mine);
+      await widget.onPick(first);
+    }
+    if (problem != null) QsToast.error(problem);
+  }
+
   Future<void> _delete(SynthPatch p) async {
     if (_k.layers.any((l) => l.sound == p.sound)) {
       QsToast.show('A layer is playing this patch: choose another sound for it first.', icon: Icons.info_outline, color: Qs.muted);
@@ -81,6 +107,7 @@ class _PatchBrowserState extends State<PatchBrowser> {
               Expanded(child: Text(list.length == 1 ? '1 patch' : '${list.length} patches', style: Qs.small)),
               QsIconButton(Icons.chevron_left, size: 28, iconSize: 18, tooltip: 'Previous patch', onPressed: list.isEmpty ? null : () => _step(list, playing, -1)),
               QsIconButton(Icons.chevron_right, size: 28, iconSize: 18, tooltip: 'Next patch', onPressed: list.isEmpty ? null : () => _step(list, playing, 1)),
+              QsIconButton(Icons.file_open_outlined, size: 28, iconSize: 15, tooltip: 'Load patch files', onPressed: _load),
               QsIconButton(Icons.add, size: 28, iconSize: 16, tooltip: 'New synth patch', onPressed: widget.onNew),
             ]),
           ),

@@ -18,8 +18,8 @@ import '../../ui/toast.dart';
 import '../../ui/widgets.dart';
 import '../pro/panes.dart' show Segmented;
 import 'keys_fx_panel.dart';
+import 'patch_browser.dart';
 import 'synth_panel.dart';
-import '../../audio/keys/synth_patch.dart';
 
 const _names = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
 String noteName(int n) => '${_names[n % 12]}${n ~/ 12 - 1}';
@@ -234,44 +234,17 @@ class _KeysScreenState extends State<KeysScreen> {
     ]);
   }
 
-  Widget _synth() => Obx(() {
-        _k.version.value;
-        final groups = <String, List<SynthPatch>>{};
-        for (final p in _k.synthPatches.where((p) => _m('${p.name} ${p.category}'))) {
-          groups.putIfAbsent(p.factory ? p.category : 'My patches', () => []).add(p);
-        }
-        // Mine first.
-        final order = [if (groups.containsKey('My patches')) 'My patches', ...groups.keys.where((k) => k != 'My patches')];
-        return ListView(children: [
-          Padding(
-            padding: const EdgeInsets.all(10),
-            child: QsButton('New synth patch', icon: Icons.add, height: 30, expand: true, onPressed: () async {
-              final p = _k.newSynth();
-              final i = _layer >= _k.layers.length ? _k.layers.length : _layer;
-              await _put(p.sound);
-              setState(() => _synthOpen = i);
-            }),
-          ),
-          for (final g in order) ...[
-            Padding(padding: const EdgeInsets.fromLTRB(14, 10, 14, 2), child: QsCaps(g)),
-            for (final p in groups[g]!)
-              _row(p.name, p.factory ? 'Synth · factory' : 'Synth · mine', Icons.graphic_eq, () => _put(p.sound),
-                  trailing: p.factory
-                      ? null
-                      : IconButton(
-                          icon: Icon(Icons.close, size: 15, color: Qs.faint),
-                          tooltip: 'Delete this patch',
-                          onPressed: () {
-                            if (_k.layers.any((l) => l.sound == p.sound)) {
-                              QsToast.show('A layer is playing this patch: choose another sound for it first.', icon: Icons.info_outline, color: Qs.muted);
-                              return;
-                            }
-                            _k.deleteSynth(p.id);
-                          },
-                        )),
-          ],
-        ]);
-      });
+  Widget _synth() => PatchBrowser(
+        layer: _layer,
+        query: _q,
+        onPick: (p) => _put(p.sound),
+        onNew: () async {
+          final p = _k.newSynth();
+          final i = _layer >= _k.layers.length ? _k.layers.length : _layer;
+          await _put(p.sound);
+          if (mounted) setState(() => _synthOpen = i);
+        },
+      );
 
   Widget _fonts() => Obx(() {
         final files = _k.soundFonts.toList();

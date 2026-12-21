@@ -10,6 +10,7 @@ import '../../audio/music_player.dart';
 import '../../audio/recorder.dart';
 import '../../audio/sample_player.dart';
 import '../../audio/stem_player.dart';
+import '../../controllers/record_studio.dart';
 import '../../controllers/account.dart';
 import '../../controllers/nav.dart';
 import '../../controllers/player.dart';
@@ -31,6 +32,7 @@ import '../live/live_loops_screen.dart';
 import '../music/music_mini_bar.dart';
 import '../music/music_screen.dart';
 import '../practice/metronome_screen.dart';
+import '../record_studio/record_studio_screen.dart';
 import '../recorder/recorder_screen.dart';
 import '../sequencer/sequencer_screen.dart';
 import '../stems/stems_screen.dart';
@@ -68,6 +70,7 @@ class ProShell extends StatefulWidget {
     ProSpace(Nav.kit, 'kit', 'Drum Kit', Icons.blur_circular, () => const KitScreen()),
     ProSpace(Nav.keys, 'keys', 'Keys', Icons.piano, () => const KeysScreen()),
     ProSpace(Nav.stems, 'stems', 'Stems', Icons.call_split, () => StemsScreen()),
+    ProSpace(Nav.recordStudio, 'record_studio', 'Record Studio', Icons.multitrack_audio, () => const RecordStudioScreen()),
     ProSpace(Nav.recorder, 'recorder', 'Recorder', Icons.mic_none, () => RecorderScreen()),
     ProSpace(Nav.breaker, 'breaker', 'Beat Breaker', Icons.content_cut, () => const BeatBreakerScreen()),
     ProSpace(Nav.practice, 'practice', 'Practice', Icons.speed, () => MetronomeScreen()),
@@ -210,13 +213,14 @@ class Transport {
   Transport._();
 
   static bool get anyPlaying =>
-      Player.to.isPlaying || StemPlayer.to.playing.value || SamplePlayer.to.playing.value || RecorderService.to.playing.value || MusicPlayer.to.playing.value;
+      Player.to.isPlaying || StemPlayer.to.playing.value || SamplePlayer.to.playing.value || RecorderService.to.playing.value || RecordStudio.to.playing.value || MusicPlayer.to.playing.value;
 
   static Future<void> stopAll() async {
     if (Player.to.isPlaying) await Player.to.stop();
     if (StemPlayer.to.playing.value) await StemPlayer.to.pause();
     if (SamplePlayer.to.playing.value) await SamplePlayer.to.stop();
     if (RecorderService.to.playing.value) await RecorderService.to.stopPlayback();
+    if (RecordStudio.to.playing.value) await RecordStudio.to.stop();
     if (MusicPlayer.to.playing.value) await MusicPlayer.to.pause();
   }
 
@@ -230,6 +234,8 @@ class Transport {
         if (StemPlayer.to.song.value != null) await StemPlayer.to.play();
       case Nav.recorder:
         await RecorderService.to.play();
+      case Nav.recordStudio:
+        await RecordStudio.to.play();
       case Nav.music:
         if (MusicPlayer.to.hasSong) await MusicPlayer.to.play();
       case Nav.practice:
@@ -248,6 +254,7 @@ class Transport {
   }
 
   static Future<void> record() async {
+    if (Nav.tab.value == Nav.recordStudio || RecordStudio.to.recording.value) return RecordStudio.to.record();
     final r = RecorderService.to;
     if (r.recording.value) {
       await r.stopRecording();
@@ -277,6 +284,7 @@ class Transport {
     if (Player.to.isPlaying) return Player.to.bpm.value;
     return switch (Nav.tab.value) {
       Nav.studio => Studio.to.bpm.value,
+      Nav.recordStudio => RecordStudio.to.p.bpm,
       Nav.sequencer => Sequencer.to.pattern.value.bpm,
       Nav.stems => StemPlayer.to.song.value?.bpm ?? Player.to.bpm.value,
       _ => Player.to.bpm.value,
@@ -288,6 +296,8 @@ class Transport {
     switch (Nav.tab.value) {
       case Nav.studio:
         Studio.to.setBpm(b);
+      case Nav.recordStudio:
+        RecordStudio.to.setBpm(b);
       case Nav.sequencer:
         Sequencer.to.setBpm(b);
       default:

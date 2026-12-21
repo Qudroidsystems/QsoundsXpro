@@ -2,7 +2,8 @@
 #
 # A small shared library with a C interface (src/qssynth.h) that the app loads with dart:ffi.
 # Our own DSP (no third-party synth code); miniaudio (public domain / MIT-0) for the sound card,
-# fetched from GitHub the first time it is configured.
+# fetched from GitHub the first time it is configured. It also decodes audio files for stem
+# separation on Windows (src/qsdecode.cpp: qs_decode_file).
 #
 # Windows: built automatically by `flutter build windows` (windows/CMakeLists.txt adds it).
 # macOS:   run native/qssynth/build_mac.sh once (it builds and installs libqssynth.dylib).
@@ -25,7 +26,7 @@ if(NOT miniaudio_POPULATED)
   FetchContent_Populate(miniaudio)
 endif()
 
-add_library(qssynth SHARED src/qssynth.cpp src/qssynth.h src/miniaudio_impl.c)
+add_library(qssynth SHARED src/qssynth.cpp src/qssynth.h src/qsdecode.cpp src/miniaudio_impl.c)
 target_include_directories(qssynth PRIVATE ${miniaudio_SOURCE_DIR})
 if(MSVC)
   target_compile_definitions(qssynth PRIVATE _USE_MATH_DEFINES)

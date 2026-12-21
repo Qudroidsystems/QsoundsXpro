@@ -15,6 +15,7 @@ import 'music/music_mini_bar.dart';
 import 'music/music_screen.dart';
 import 'player_bar.dart';
 import 'pro/pro_shell.dart';
+import 'record_studio/record_studio_screen.dart';
 import 'recorder/recorder_screen.dart';
 import 'practice/metronome_screen.dart';
 import 'sequencer/sequencer_screen.dart';
@@ -49,6 +50,7 @@ class HomeScreen extends StatelessWidget {
     _Section(Nav.music, 'Music', Icons.headphones_rounded, () => const MusicScreen()),
     _Section(Nav.studio, 'Studio', Icons.tune, () => StudioScreen()),
     _Section(Nav.recorder, 'Record', Icons.mic_none, () => RecorderScreen()),
+    _Section(Nav.recordStudio, 'Record Studio', Icons.multitrack_audio, () => const RecordStudioScreen()),
     _Section(Nav.live, 'Live Loops', Icons.apps_rounded, () => const LiveLoopsScreen()),
     _Section(Nav.kit, 'Drum Kit', Icons.blur_circular, () => const KitScreen()),
     _Section(Nav.keys, 'Keys', Icons.piano, () => const KeysScreen()),
@@ -77,6 +79,9 @@ class HomeScreen extends StatelessWidget {
       PanelItem('studio.browser', 'Pattern bank', Icons.view_sidebar_outlined),
       PanelItem('studio.mixer', 'Mixer', Icons.tune),
       PanelItem('studio.inspector', 'Inspector', Icons.info_outline),
+    ],
+    Nav.recordStudio: const [
+      PanelItem('rs.mixer', 'Mixer', Icons.tune),
     ],
     Nav.recorder: const [
       PanelItem('rec.takes', 'Takes', Icons.list_alt),
@@ -272,7 +277,7 @@ class _PhoneNav extends StatelessWidget {
       isScrollControlled: true,
       builder: (c) => SafeArea(
         child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          for (final id in [Nav.music, Nav.live, Nav.kit, Nav.keys, Nav.recorder, Nav.breaker, Nav.library, Nav.studio, Nav.account])
+          for (final id in [Nav.music, Nav.live, Nav.kit, Nav.keys, Nav.recordStudio, Nav.recorder, Nav.breaker, Nav.library, Nav.studio, Nav.account])
             ListTile(
               leading: Icon(HomeScreen._byId(id).icon, color: Qs.text),
               title: Text(HomeScreen._byId(id).label, style: Qs.body),

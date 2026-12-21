@@ -1,4 +1,6 @@
+import 'macros.dart';
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart' show Icons;
 import 'package:get/get.dart';
@@ -14,6 +16,7 @@ import 'keys_fx.dart';
 import 'plugin_host.dart';
 import 'sampler.dart';
 import 'soundfont.dart';
+import 'patch_file.dart';
 import 'synth_engine.dart';
 import 'synth_patch.dart';
 
@@ -41,6 +44,9 @@ class KeysLayer {
   KeysInstrument? instrument;
   bool loading = false;
   String? problem;
+
+  /// Counts the loads started, so one overtaken by a newer choice is dropped.
+  int loadTurn = 0;
 
   String get label {
     if (sound.startsWith('synth:') && Get.isRegistered<KeysService>()) {
@@ -118,7 +124,16 @@ class KeysService extends GetxService {
   /// Synth patches: the factory ones, then the player's own.
   final RxList<SynthPatch> synthPatches = <SynthPatch>[].obs;
 
+  /// Ids of the starred synth patches.
+  final RxSet<String> synthFavourites = <String>{}.obs;
+
+  void toggleSynthFavourite(String id) {
+    synthFavourites.contains(id) ? synthFavourites.remove(id) : synthFavourites.add(id);
+    _box.write('keys_synth_favs', synthFavourites.toList());
+  }
+
   Future<KeysService> start() async {
+    synthFavourites.assignAll([for (final id in _box.read<List>('keys_synth_favs') ?? const []) '$id']);
     synthPatches.assignAll([
       ...SynthPatch.factoryPatches,
       for (final j in _box.read<List>('keys_synth') ?? const []) if (j is Map) SynthPatch.fromJson(j),
@@ -145,6 +160,8 @@ class KeysService extends GetxService {
   }
 
   Future<void> _load(KeysLayer l) async {
+    // Another sound may be chosen before this one is ready: only the last one stays.
+    final turn = ++l.loadTurn;
     l.loading = true;
     l.problem = null;
     version.value++;
@@ -152,16 +169,21 @@ class KeysService extends GetxService {
     l.instrument = null;
     try {
       if (old != null) await old.dispose();
-      l.instrument = await _make(l.sound);
-      l.instrument!.volume = l.volume;
-      if (l.preset != null) await l.instrument!.choosePreset(l.preset!);
-      if (!l.fx.isEmpty) await l.instrument!.setEffects(l.fx);
+      if (turn != l.loadTurn) return;
+      final made = await _make(l.sound);
+      if (turn != l.loadTurn) return await made.dispose();
+      l.instrument = made;
+      made.volume = l.volume;
+      if (l.preset != null) await made.choosePreset(l.preset!);
+      if (turn == l.loadTurn && !l.fx.isEmpty) await made.setEffects(l.fx);
     } catch (e, s) {
-      l.problem = '$e';
+      if (turn == l.loadTurn) l.problem = '$e';
       CrashLog.error(e, s, where: 'keys load ${l.sound}');
     } finally {
-      l.loading = false;
-      version.value++;
+      if (turn == l.loadTurn) {
+        l.loading = false;
+        version.value++;
+      }
     }
   }
 
@@ -224,7 +246,11 @@ class KeysService extends GetxService {
       layers[index].preset = null;
     }
     // A synth patch brings its own filter and effects.
-    if (sound.startsWith('synth:')) layers[index].fx = synthPatch(sound.substring(6))?.fx.copy() ?? layers[index].fx;
+    if (sound.startsWith('synth:')) {
+      final p = synthPatch(sound.substring(6));
+      // Without the live engine, a patch made for it keeps at least its filter, delay and reverb.
+      if (p != null) layers[index].fx = p.liveOn && p.fx.isEmpty && !QsSynthLib.available ? p.live.asFx() : p.fx.copy();
+    }
     _save();
     await _load(layers[index]);
   }
@@ -234,6 +260,7 @@ class KeysService extends GetxService {
   Future<void> removeLayer(int index) async {
     if (index < 0 || index >= layers.length) return;
     final l = layers.removeAt(index);
+    l.loadTurn++; // a sound still loading for it is dropped
     _save();
     await l.instrument?.dispose();
   }
@@ -304,16 +331,37 @@ class KeysService extends GetxService {
   /// A new plain patch (or a copy of [from]), saved with the player's patches.
   SynthPatch newSynth({SynthPatch? from}) {
     final p = from == null ? SynthPatch.init(_newId()) : from.copyWith(id: _newId(), name: '${from.name} copy');
-    p.category = 'Mine';
     synthPatches.add(p);
     _saveSynths();
     return p;
+  }
+
+  /// Adds the patch in a patch file to the player's own. Throws a message when it isn't one.
+  Future<SynthPatch> importSynth(Uint8List bytes) async {
+    final p = await PatchFile.decode(bytes, _newId());
+    synthPatches.add(p);
+    _saveSynths();
+    return p;
+  }
+
+  final synthHistory = PatchHistory();
+
+  /// Takes back (or, with [redo], brings back) the last change to one of the player's patches.
+  void undoSynth(String id, {bool redo = false}) {
+    final at = synthPatches.indexWhere((p) => p.id == id);
+    if (at < 0 || synthPatches[at].factory) return;
+    final p = redo ? synthHistory.redo(synthPatches[at]) : synthHistory.undo(synthPatches[at]);
+    if (p == null) return;
+    synthPatches[at] = p;
+    updateSynth(p);
   }
 
   void deleteSynth(String id) {
     final p = synthPatch(id);
     if (p == null || p.factory) return;
     synthPatches.remove(p);
+    synthHistory.forget(id);
+    if (synthFavourites.contains(id)) toggleSynthFavourite(id);
     _saveSynths();
   }
 
@@ -326,7 +374,7 @@ class KeysService extends GetxService {
     final p = synthPatch(l.sound.substring(6));
     if (p == null) return null;
     if (!p.factory) return p;
-    final mine = p.copyWith(id: _newId(), name: '${p.name} (mine)')..category = 'Mine';
+    final mine = p.copyWith(id: _newId(), name: '${p.name} (mine)');
     mine.fx = l.fx.copy();
     synthPatches.add(mine);
     for (final x in layers.where((x) => x.sound == l.sound && x == l)) {
@@ -476,6 +524,8 @@ class KeysService extends GetxService {
   }
 
   void controller(int number, int value, {int channel = 0}) {
+    // A knob learnt by a macro turns the macro instead (Keys › Synth › Macros).
+    if (MacroBank.to.onController(channel, number, value)) return;
     if (number == 64) sustain.value = value >= 64;
     for (final l in layers) {
       l.instrument?.controllerCh(channel, number, value);

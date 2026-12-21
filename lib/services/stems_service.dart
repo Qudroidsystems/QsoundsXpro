@@ -3,12 +3,18 @@ import 'dart:io';
 
 import 'package:flutter_soloud/flutter_soloud.dart';
 import 'package:get/get.dart';
+import 'package:get_storage/get_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../audio/chord_id.dart';
+import '../audio/audio_edit.dart';
 import '../audio/pattern.dart';
+import '../audio/separator/demucs.dart';
+import '../audio/separator/separator_model.dart';
 import '../audio/stem_player.dart';
 import '../controllers/account.dart';
+import '../core/config.dart';
+import '../core/storage.dart';
 import '../data/local_db.dart';
 import '../data/song.dart';
 import '../ui/waveform.dart';
@@ -29,10 +35,21 @@ class StemsService extends GetxService {
 
   Future<StemsService> start() async {
     songs.assignAll(await LocalDb.instance.songs());
+    // A separation on this computer cut off when the app closed: start it again by itself.
+    final pending = _pending();
+    for (final x in songs.where((x) => x.status == 'processing' && x.serverId == null && pending.containsKey(x.id)).toList()) {
+      x.message = 'Starting the separation again (the app was closed)…';
+      Future<void>.delayed(const Duration(seconds: 3), () async {
+        await _removeParts(x);
+        try {
+          await separateHere(x, stemCount: pending[x.id]!);
+        } catch (_) {} // shown on the song
+      });
+    }
     // An upload cut off when the app closed: the song is still here, separate it again from its menu.
-    for (final x in songs.where((x) => x.status == 'uploading')) {
+    for (final x in songs.where((x) => x.status == 'uploading' || (x.status == 'processing' && x.serverId == null && !pending.containsKey(x.id)))) {
+      x.message = 'Not separated · the ${x.status == 'uploading' ? 'upload' : 'separation'} was interrupted';
       x.status = 'failed';
-      x.message = 'Not separated · the upload was interrupted';
       await LocalDb.instance.saveSong(x);
     }
     if (songs.any((s) => s.status == 'processing')) _startPolling();
@@ -52,7 +69,16 @@ class StemsService extends GetxService {
     return (dot > 0 ? name.substring(0, dot) : name).replaceAll('_', ' ').trim();
   }
 
+  /// Songs deleted since the app started: work still finishing for one must not bring it back.
+  final _deleted = <String>{};
+
+  /// How many stems each song was last asked to be split into, for trying again.
+  final _askedFor = <String, int>{};
+
+  int stemsAskedFor(Song s) => _askedFor[s.id] ?? 4;
+
   Future<void> _save(Song s) async {
+    if (_deleted.contains(s.id)) return;
     await LocalDb.instance.saveSong(s);
     final i = songs.indexWhere((x) => x.id == s.id);
     if (i < 0) {
@@ -61,6 +87,180 @@ class StemsService extends GetxService {
       songs[i] = s;
     }
     songs.refresh();
+  }
+
+  // ------------------------------------------------------------------ where to separate
+
+  /// Where a song is split: 'device', 'server' or 'ask', from Account › Stems, else the build's
+  /// default (AppConfig.separateDefault). 'device' falls back to the server where this computer
+  /// can't separate. Moving everyone to the server later is that one default.
+  static String whereToSeparate() {
+    var where = Store.separateWhere ?? AppConfig.separateDefault;
+    if (where != 'server' && !Demucs.supported) where = 'server';
+    return where;
+  }
+
+  /// Splits [song] where [where] says ('device' or 'server').
+  Future<void> separateAt(String where, Song song, {int stemCount = 4}) =>
+      where == 'device' ? separateHere(song, stemCount: stemCount) : separate(song, stemCount: stemCount);
+
+  // ------------------------------------------------------------------ separate on this computer
+
+  /// Songs being separated on this computer, and how to stop each.
+  final _cancels = <String, Completer<void>>{};
+
+  bool separatingHere(Song s) => _cancels.containsKey(s.id);
+
+  /// Separations on this computer that have started and not ended (song id → stem count), kept
+  /// on the device so one cut off by closing the app starts again when it opens.
+  static final _box = GetStorage();
+  static Map<String, int> _pending() =>
+      {for (final e in (_box.read<Map>('local_separations') ?? const {}).entries) '${e.key}': (e.value as num).toInt()};
+  static void _setPending(String id, int? stems) {
+    final m = _pending();
+    if (stems == null) {
+      m.remove(id);
+    } else {
+      m[id] = stems;
+    }
+    _box.write('local_separations', m);
+  }
+
+  /// Splits a song (only its mix so far) into [stemCount] stems (2, 4 or 6) on this computer:
+  /// the model for that count is downloaded the first time it is needed. The song plays as its mix meanwhile; the stems replace it when they are done.
+  Future<void> separateHere(Song song, {int stemCount = 4}) async {
+    if (_cancels.containsKey(song.id)) return;
+    final cancel = Completer<void>();
+    _cancels[song.id] = cancel;
+    _askedFor[song.id] = stemCount;
+    _setPending(song.id, stemCount);
+    song.serverId = null; // an earlier try on the server is over: don't ask it about this one
+    final source = song.stems.first.path;
+    song.status = 'processing';
+    song.message = 'Getting the separator ready…';
+    await _save(song);
+    var last = -1;
+    Stopwatch? clock;
+    void tell(String what, double p, {bool eta = false}) {
+      final pc = (p * 100).floor();
+      if (pc == last) return;
+      last = pc;
+      var left = '';
+      if (eta) {
+        clock ??= Stopwatch()..start();
+        final s = clock!.elapsed.inSeconds;
+        if (p > 0.08 && s > 10) {
+          final rest = (s / p * (1 - p)).round();
+          left = rest < 60 ? ' · under a minute left' : ' · about ${(rest / 60).ceil()} min left';
+        }
+      }
+      song.message = '$what $pc%$left';
+      songs.refresh();
+    }
+
+    try {
+      final sep = SeparatorModel.forStems(stemCount);
+      String model;
+      if (await sep.present()) {
+        model = (await sep.file()).path;
+      } else {
+        model = await Future.any([
+          sep.ensure(onProgress: (p) => tell('Downloading the separator (${sep.size}, once) ·', p)),
+          cancel.future.then<String>((_) => throw const SeparationCancelled()),
+        ]);
+      }
+      last = -1;
+      final dir = await _songDir(song.id);
+      final out = await Demucs.separate(
+        model: model,
+        input: source,
+        outDir: dir.path,
+        stems: stemCount,
+        modelSources: sep.sources,
+        cancel: cancel,
+        onProgress: (p) => tell('Separating on this computer ·', p, eta: true),
+      );
+      song.stems
+        ..clear()
+        ..addAll(_ordered([for (final o in out) Stem(name: o.name, path: o.path, peaks: o.peaks)]));
+      song.status = 'ready';
+      song.message = null;
+      await _save(song);
+      await _reloadIfPlaying(song);
+      unawaited(_analyse(song));
+    } on SeparationCancelled {
+      await _removeParts(song);
+      song.status = 'ready';
+      song.message = null;
+      await _save(song);
+    } catch (e, st) {
+      CrashLog.error(e, st, where: 'separate here');
+      song.status = 'failed';
+      song.message = 'Not separated · ${'$e'.replaceFirst('Exception: ', '')}';
+      await _save(song);
+      rethrow;
+    } finally {
+      _cancels.remove(song.id);
+      _setPending(song.id, null);
+    }
+  }
+
+  /// Unfinished stem files left by a cancelled separation.
+  Future<void> _removeParts(Song s) async {
+    if (_deleted.contains(s.id)) return; // its folder is gone
+    try {
+      final dir = await _songDir(s.id);
+      await for (final f in dir.list()) {
+        if (f is File && f.path.endsWith('.wav.part')) await f.delete();
+      }
+    } catch (_) {}
+  }
+
+  /// Stops a separation on this computer; the song stays as its mix.
+  void cancelHere(Song s) {
+    final c = _cancels[s.id];
+    if (c != null && !c.isCompleted) c.complete();
+  }
+
+  /// Tempo (from the drums), chords and key for a song separated here.
+  Future<void> _analyse(Song s) async {
+    try {
+      final drums = s.stems.firstWhereOrNull((x) => x.name.toLowerCase() == 'drums');
+      if (drums != null && s.bpm == null && s.durationMs > 0) {
+        const rate = 11025;
+        final raw = await SoLoud.instance.readSamplesFromFile(drums.path, (s.durationMs / 1000 * rate).round());
+        final bpm = AudioEdit.estimateBpm(AudioEdit.onsets(raw, rate), rate);
+        if (bpm != null) s.bpm = bpm.roundToDouble();
+      }
+      if (s.chords.isEmpty) await findChords(s);
+      s.key ??= keyFromChords(s.chords);
+      await _save(s);
+    } catch (e, st) {
+      CrashLog.error(e, st, where: 'analyse separated song');
+    }
+  }
+
+  /// The song's key, guessed from the chord heard longest: "A Minor", "Eb Major"…
+  static String? keyFromChords(List<ChordSpan> chords) {
+    final time = <String, double>{};
+    for (final c in chords) {
+      final m = RegExp(r'^([A-G][#b]?)(m(?!aj))?').firstMatch(c.name);
+      if (m == null) continue;
+      final k = '${m.group(1)} ${m.group(2) != null ? 'Minor' : 'Major'}';
+      time[k] = (time[k] ?? 0) + (c.end - c.start);
+    }
+    if (time.isEmpty) return null;
+    return (time.entries.toList()..sort((a, b) => b.value.compareTo(a.value))).first.key;
+  }
+
+  Future<void> _reloadIfPlaying(Song s) async {
+    final p = StemPlayer.to;
+    if (p.song.value?.id != s.id) return;
+    final at = p.position.value;
+    final was = p.playing.value;
+    await p.load(s);
+    p.seek(at);
+    if (was) await p.play();
   }
 
   // ------------------------------------------------------------------ separate online
@@ -94,6 +294,7 @@ class StemsService extends GetxService {
       await _save(song);
       throw const CloudError(401, 'sign_in', 'Sign in to separate songs into stems.');
     }
+    _askedFor[song.id] = stemCount;
     final path = song.stems.first.path;
     song.status = 'uploading';
     song.message = 'Uploading…';
@@ -188,14 +389,7 @@ class StemsService extends GetxService {
     s.message = null;
     await _save(s);
     // Open in the player as the mix: load the stems in its place, at the same spot.
-    final p = StemPlayer.to;
-    if (p.song.value?.id == s.id) {
-      final at = p.position.value;
-      final was = p.playing.value;
-      await p.load(s);
-      p.seek(at);
-      if (was) await p.play();
-    }
+    await _reloadIfPlaying(s);
   }
 
   static const _order = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'];
@@ -282,6 +476,9 @@ class StemsService extends GetxService {
   }
 
   Future<void> delete(Song s) async {
+    _deleted.add(s.id);
+    cancelHere(s);
+    if (StemPlayer.to.song.value?.id == s.id) await StemPlayer.to.unload();
     await LocalDb.instance.deleteSong(s.id);
     songs.removeWhere((x) => x.id == s.id);
     try {

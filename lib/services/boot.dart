@@ -13,6 +13,7 @@ import '../audio/music_player.dart';
 import '../audio/recorder.dart';
 import '../audio/sample_player.dart';
 import '../audio/stem_player.dart';
+import '../controllers/record_studio.dart';
 import '../controllers/account.dart';
 import '../controllers/live_loops.dart';
 import '../controllers/player.dart';
@@ -66,6 +67,7 @@ class Boot {
         await Get.putAsync<StemPlayer>(() => StemPlayer().start(), permanent: true);
         await Get.putAsync<SamplePlayer>(() => SamplePlayer().start(), permanent: true);
         await Get.putAsync<RecorderService>(() => RecorderService().start(), permanent: true);
+        await Get.putAsync<RecordStudio>(() => RecordStudio().start(), permanent: true);
       }),
       ('Opening the sequencer', () => Get.putAsync<Sequencer>(() => Sequencer().start(), permanent: true)),
       ('Setting up the studio', () => Get.putAsync<Studio>(() => Studio().start(), permanent: true)),
@@ -110,12 +112,13 @@ class Boot {
     }
 
     // On desktop, ask before quitting only while something is playing, recording or unsaved.
-    QuitGuard.busy = () => Player.to.isPlaying || StemPlayer.to.playing.value || Sequencer.to.dirty.value || RecorderService.to.recording.value;
+    QuitGuard.busy = () => Player.to.isPlaying || StemPlayer.to.playing.value || Sequencer.to.dirty.value || RecorderService.to.recording.value || RecordStudio.to.recording.value;
     QuitGuard.beforeQuit = () async {
       await Player.to.stop();
       await StemPlayer.to.stop();
       await SamplePlayer.to.stop();
       await RecorderService.to.stopRecording();
+      await RecordStudio.to.stop(); // keeps the take being recorded
     };
     if (AppConfig.isDesktop) QuitGuard.install();
     step.value = 'Ready';

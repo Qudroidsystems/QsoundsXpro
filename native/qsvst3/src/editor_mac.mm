@@ -72,9 +72,13 @@ public:
 
 	void close() override
 	{
-		dispatch_async(dispatch_get_main_queue(), ^{
+		// At once where possible: the plug-in may be unloaded right after.
+		if ([NSThread isMainThread])
 			[window close];
-		});
+		else
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[window close];
+			});
 	}
 
 private:

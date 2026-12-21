@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
+import '../../audio/separator/separator_model.dart';
 import '../../audio/stem_player.dart';
 import '../../controllers/player.dart';
 import '../../data/song.dart';
@@ -53,8 +55,23 @@ class _StemsScreenState extends State<StemsScreen> {
     if (mounted) Toaster.show(context, 'Not separated: ${e.message} The song is still here to play; separate it again from its menu.');
   }
 
-  /// Separates a song that is only its mix (again, after a failed try, or one opened to loop).
+  /// Separates a song that is only its mix (new, after a failed try, or one opened to loop): on
+  /// this computer or on the server, as chosen in Settings (or asked each time).
   Future<void> _separate(Song s, int stems) async {
+    var where = StemsService.whereToSeparate();
+    if (where == 'ask') {
+      final pick = await _askWhere();
+      if (pick == null) return;
+      where = pick;
+    }
+    if (where == 'device') {
+      final sep = SeparatorModel.forStems(stems);
+      if (!await sep.present() && !await _confirmModelDownload(sep, stems)) return;
+      StemsService.to.separateHere(s, stemCount: stems).catchError((Object e) {
+        if (mounted) Toaster.show(context, 'Not separated: ${'$e'.replaceFirst('Exception: ', '')}');
+      });
+      return;
+    }
     try {
       await StemsService.to.separate(s, stemCount: stems);
       if (mounted) Toaster.show(context, 'Uploaded. The stems will replace the mix when they are ready.');
@@ -62,6 +79,52 @@ class _StemsScreenState extends State<StemsScreen> {
       _separationFailed(e);
     }
   }
+
+  Future<String?> _askWhere() => showDialog<String>(
+        context: context,
+        builder: (c) => SimpleDialog(
+          backgroundColor: Qs.raised,
+          title: Text('Separate where?', style: TextStyle(color: Qs.text)),
+          children: [
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(c, 'device'),
+              child: ListTile(
+                leading: Icon(Icons.computer, color: Qs.purple),
+                title: Text('On this computer'),
+                subtitle: Text('Works offline · a few minutes', style: Qs.small),
+              ),
+            ),
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(c, 'server'),
+              child: ListTile(
+                leading: Icon(Icons.cloud_outlined, color: Qs.cyan),
+                title: Text('On the Qsounds server'),
+                subtitle: Text('Needs internet and an account', style: Qs.small),
+              ),
+            ),
+          ],
+        ),
+      );
+
+  Future<bool> _confirmModelDownload(SeparatorModel sep, int stems) async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          backgroundColor: Qs.raised,
+          title: Text('Download the separator?', style: TextStyle(color: Qs.text)),
+          content: Text(
+            '${stems == 6 ? 'Separating into 6 stems' : 'Separating'} on this computer needs a ${sep.size} model, '
+            'downloaded once and kept for every song after. '
+            'You can keep playing the song while it downloads.',
+            style: TextStyle(color: Qs.muted),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Not now')),
+            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Download')),
+          ],
+        ),
+      ) ==
+      true;
 
   Future<void> _open(Song s) async {
     if (!s.ready) return;
@@ -87,8 +150,14 @@ class _StemsScreenState extends State<StemsScreen> {
           ListTile(
             leading: Icon(Icons.call_split, color: Qs.purple),
             title: Text('Separate a song into 4 stems'),
-            subtitle: Text('Vocals, drums, bass, other · online, takes a few minutes', style: Qs.small),
+            subtitle: Text('Vocals, drums, bass, other · takes a few minutes', style: Qs.small),
             onTap: () => Navigator.pop(c, 'sep4'),
+          ),
+          ListTile(
+            leading: Icon(Icons.call_split, color: Qs.magenta),
+            title: Text('Separate into 6 stems'),
+            subtitle: Text('Adds guitar and piano · takes longer', style: Qs.small),
+            onTap: () => Navigator.pop(c, 'sep6'),
           ),
           ListTile(
             leading: Icon(Icons.call_split, color: Qs.cyan),
@@ -123,12 +192,13 @@ class _StemsScreenState extends State<StemsScreen> {
     if (paths.isEmpty) return;
     try {
       switch (choice) {
+        case 'sep6':
         case 'sep4':
         case 'sep2':
           // Open it here at once; the separation runs in the background and swaps in the stems.
-          final song = await StemsService.to.importAndSeparate(paths.first, stemCount: choice == 'sep2' ? 2 : 4, onError: _separationFailed);
+          final song = await StemsService.to.openMix(paths.first);
           await _open(song);
-          if (mounted) Toaster.show(context, 'The song is ready to play. Its stems will replace the mix when the separation is done.');
+          unawaited(_separate(song, int.parse(choice.substring(3))));
         case 'stems':
           await _open(await StemsService.to.openStems(paths));
         case 'mix':
@@ -401,6 +471,48 @@ class _StemsScreenState extends State<StemsScreen> {
 
 // ---------------------------------------------------------------------------------- top bar
 
+/// Under the song's title: how its separation is going, or why it did not happen (with Retry).
+class _SeparationLine extends StatelessWidget {
+  const _SeparationLine({required this.song, this.onSeparate});
+
+  final Song song;
+  final void Function(int stems)? onSeparate;
+
+  @override
+  Widget build(BuildContext context) => Obx(() {
+        StemsService.to.songs.length; // follow changes to the songs
+        final s = StemsService.to.songs.firstWhereOrNull((x) => x.id == song.id) ?? song;
+        final up = StemsService.to.uploads[s.id];
+        final (text, color) = switch (s.status) {
+          'uploading' => ('Uploading for separation ${((up ?? 0) * 100).round()}% · playing the mix meanwhile', Qs.orange),
+          'processing' => ('${s.message ?? 'Separating…'} · playing the mix meanwhile', Qs.orange),
+          'failed' => (s.message ?? 'Not separated', Qs.red),
+          _ => StemsService.canSeparate(s)
+              ? ('Mix only · not separated into stems', Qs.muted)
+              : (s.artist.isEmpty ? '${s.stems.length} stems' : s.artist, Qs.muted),
+        };
+        final retry = onSeparate != null && StemsService.canSeparate(s);
+        final here = StemsService.to.separatingHere(s);
+        return Row(children: [
+          Flexible(child: Text(text, overflow: TextOverflow.ellipsis, style: TextStyle(color: color, fontSize: 13.5))),
+          if (here) ...[
+            const SizedBox(width: 10),
+            QsPressable(
+              onTap: () => StemsService.to.cancelHere(s),
+              child: Text('Cancel', style: TextStyle(color: Qs.purple, fontSize: 13.5, fontWeight: FontWeight.w600)),
+            ),
+          ],
+          if (retry) ...[
+            const SizedBox(width: 10),
+            QsPressable(
+              onTap: () => onSeparate!(StemsService.to.stemsAskedFor(s)),
+              child: Text(s.status == 'failed' ? 'Try again' : 'Separate', style: TextStyle(color: Qs.purple, fontSize: 13.5, fontWeight: FontWeight.w600)),
+            ),
+          ],
+        ]);
+      });
+}
+
 class _TopBar extends StatelessWidget {
   const _TopBar({required this.song, required this.onExport, this.onSeparate});
 
@@ -441,8 +553,10 @@ class _TopBar extends StatelessWidget {
         Expanded(
           child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(s?.title ?? 'Stem player', overflow: TextOverflow.ellipsis, style: TextStyle(color: Qs.text, fontSize: 16, fontWeight: FontWeight.w600)),
-            Text(s == null ? 'Separate a song and play along' : (s.artist.isEmpty ? '${s.stems.length} stems' : s.artist),
-                style: TextStyle(color: Qs.muted, fontSize: 13.5)),
+            if (s == null)
+              Text('Separate a song and play along', style: TextStyle(color: Qs.muted, fontSize: 13.5))
+            else
+              _SeparationLine(song: s, onSeparate: onSeparate),
           ]),
         ),
         if (s != null && wide) ...[
@@ -498,17 +612,19 @@ class _TopBar extends StatelessWidget {
                   s.stems[i].solo = false;
                 }
                 p.setStemVolume(0, s!.stems.first.volume);
+              case 'sep6':
+                onSeparate?.call(6);
               case 'sep4':
                 onSeparate?.call(4);
               case 'sep2':
                 onSeparate?.call(2);
               case 'delete':
-                await p.unload();
-                await StemsService.to.delete(s!);
+                if (await confirmDeleteSong(context, s!)) await StemsService.to.delete(s);
             }
           },
           itemBuilder: (c) => [
             if (s != null && StemsService.canSeparate(s)) ...[
+              PopupMenuItem(value: 'sep6', child: Text('Separate into 6 stems (adds guitar, piano)')),
               PopupMenuItem(value: 'sep4', child: Text('Separate into 4 stems')),
               PopupMenuItem(value: 'sep2', child: Text('Separate into vocals + instrumental')),
               PopupMenuDivider(),
@@ -580,6 +696,27 @@ class _StemControls extends StatelessWidget {
   }
 }
 
+/// Asks before a song (its stems and its copy of the file) is removed from this device and,
+/// when it was separated there, from the Qsounds server.
+Future<bool> confirmDeleteSong(BuildContext context, Song song) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: Qs.raised,
+        title: Text('Delete "${song.title}"?', style: TextStyle(color: Qs.text)),
+        content: Text(
+          'Its stems and the copy of the song kept by Qsounds are removed${song.serverId != null ? ', on this device and on the server' : ''}. '
+          'The file you imported it from is not touched.',
+          style: TextStyle(color: Qs.muted),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(c, true), child: Text('Delete', style: TextStyle(color: Qs.red))),
+        ],
+      ),
+    ) ==
+    true;
+
 class _SongTile extends StatelessWidget {
   const _SongTile({required this.song, required this.current, required this.onOpen});
 
@@ -616,6 +753,15 @@ class _SongTile extends StatelessWidget {
                 Text(song.title, overflow: TextOverflow.ellipsis, style: Qs.body),
                 Text(sub, overflow: TextOverflow.ellipsis, style: Qs.small),
               ]),
+            ),
+            Tooltip(
+              message: 'Delete this song',
+              child: QsPressable(
+                onTap: () async {
+                  if (await confirmDeleteSong(context, song)) await StemsService.to.delete(song);
+                },
+                child: Padding(padding: EdgeInsets.all(4), child: Icon(Icons.delete_outline, size: 18, color: Qs.muted)),
+              ),
             ),
           ]),
         ),

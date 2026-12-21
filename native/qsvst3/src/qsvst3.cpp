@@ -7,6 +7,7 @@
 #include "qsvst3.h"
 #include "editor.h"
 
+#include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/eventlist.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
 #include "public.sdk/source/vst/hosting/module.h"
@@ -43,8 +44,74 @@ struct Midi {
 	uint8_t status, d1, d2;
 };
 
+/// What a plug-in's own window tells us: the knobs turned there. They reach the sound with the
+/// next block processed.
+class Edits : public IComponentHandler {
+public:
+	tresult PLUGIN_API beginEdit(ParamID) SMTG_OVERRIDE { return kResultOk; }
+	tresult PLUGIN_API performEdit(ParamID id, ParamValue value) SMTG_OVERRIDE
+	{
+		std::lock_guard<std::mutex> l(lock);
+		pending[id] = value;
+		count++;
+		return kResultOk;
+	}
+	tresult PLUGIN_API endEdit(ParamID) SMTG_OVERRIDE { return kResultOk; }
+	tresult PLUGIN_API restartComponent(int32 flags) SMTG_OVERRIDE
+	{
+		if (flags & kParamValuesChanged) count++; // a preset was chosen, for example
+		return kResultOk;
+	}
+	tresult PLUGIN_API queryInterface(const TUID iid, void** obj) SMTG_OVERRIDE
+	{
+		if (FUnknownPrivate::iidEqual(iid, IComponentHandler::iid) || FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
+			*obj = static_cast<IComponentHandler*>(this);
+			return kResultOk;
+		}
+		*obj = nullptr;
+		return kNoInterface;
+	}
+	uint32 PLUGIN_API addRef() SMTG_OVERRIDE { return 1; } // lives in its Instance
+	uint32 PLUGIN_API release() SMTG_OVERRIDE { return 1; }
+
+	/// Moves the changes into [to]. From the sound card's thread it never waits.
+	void drain(ParameterChanges& to, bool wait)
+	{
+		std::unique_lock<std::mutex> l(lock, std::defer_lock);
+		if (wait)
+			l.lock();
+		else if (!l.try_lock())
+			return;
+		for (auto& [id, value] : pending) {
+			int32 idx = 0, point = 0;
+			if (auto* q = to.addParameterData(id, idx)) q->addPoint(0, value, point);
+		}
+		pending.clear();
+	}
+	bool waiting()
+	{
+		std::lock_guard<std::mutex> l(lock);
+		return !pending.empty();
+	}
+	void forget()
+	{
+		std::lock_guard<std::mutex> l(lock);
+		pending.clear();
+	}
+
+	std::atomic<int> count {0};
+
+private:
+	std::mutex lock;
+	std::map<ParamID, ParamValue> pending;
+};
+
 struct Instance {
 	int id = 0;
+	Edits edits;
+	int block = 0;
+	std::mutex work; // effects: rendering, or reading and setting the state
+	std::vector<uint8_t> state;
 	std::string name;
 	VST3::Hosting::Module::Ptr module;
 	IPtr<PlugProvider> provider;
@@ -66,6 +133,7 @@ struct Instance {
 	{
 		if (processor && processing) processor->setProcessing(false);
 		if (component && processing) component->setActive(false);
+		if (controller) controller->setComponentHandler(nullptr);
 		data.unprepare();
 		processor = nullptr;
 		midiMapping = nullptr;
@@ -82,6 +150,7 @@ HostApplication* g_host = nullptr;
 
 std::mutex g_lock; // guards g_instances
 std::map<int, std::shared_ptr<Instance>> g_instances;
+std::map<int, std::shared_ptr<Instance>> g_effects; // never played by the sound card
 int g_nextId = 1;
 
 ma_device g_device;
@@ -94,6 +163,16 @@ int64_t g_frames = 0;
 std::vector<float> g_mixL, g_mixR;
 
 void setError(const std::string& e) { g_error = e; }
+
+std::shared_ptr<Instance> find(int id)
+{
+	std::lock_guard<std::mutex> l(g_lock);
+	for (auto* m : {&g_instances, &g_effects}) {
+		auto it = m->find(id);
+		if (it != m->end()) return it->second;
+	}
+	return nullptr;
+}
 
 void ensureHost()
 {
@@ -135,6 +214,7 @@ void drainMidi(Instance& in)
 	}
 	in.events.clear();
 	in.params.clearQueue();
+	in.edits.drain(in.params, false);
 	for (auto& m : q) {
 		const uint8_t type = m.status & 0xF0;
 		const int16 ch = m.status & 0x0F;
@@ -259,6 +339,132 @@ public:
 };
 Frame g_frame;
 
+/// Loads a plug-in and switches it on; null with the error set when it can't.
+std::shared_ptr<Instance> create(const char* path, const char* id, double rate, int block, bool effect)
+{
+	ensureHost();
+	if (!path || !id) {
+		setError("No plug-in given.");
+		return nullptr;
+	}
+	std::string err;
+	auto module = VST3::Hosting::Module::create(path, err);
+	if (!module) {
+		setError("The plug-in could not be opened: " + err);
+		return nullptr;
+	}
+	auto uid = VST3::UID::fromString(std::string(id));
+	if (!uid) {
+		setError("Unknown plug-in id.");
+		return nullptr;
+	}
+	const auto& factory = module->getFactory();
+	VST3::Hosting::ClassInfo info;
+	bool found = false;
+	for (const auto& ci : factory.classInfos()) {
+		if (ci.ID() == *uid) {
+			info = ci;
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		setError("That plug-in is no longer in the plug-in.");
+		return nullptr;
+	}
+
+	auto in = std::make_shared<Instance>();
+	in->name = info.name();
+	in->module = module;
+	in->provider = owned(new PlugProvider(factory, info, true));
+	if (!in->provider->initialize()) {
+		setError("The plug-in did not start.");
+		return nullptr;
+	}
+	in->component = in->provider->getComponentPtr();
+	in->controller = in->provider->getControllerPtr();
+	in->processor = FUnknownPtr<IAudioProcessor>(in->component);
+	if (in->controller) in->midiMapping = FUnknownPtr<IMidiMapping>(in->controller);
+	if (!in->processor) {
+		setError("The plug-in has no audio processor.");
+		return nullptr;
+	}
+
+	if (in->controller) {
+		in->controller->setComponentHandler(&in->edits);
+		MemoryStream now; // the controller starts from the sound the component has
+		if (in->component->getState(&now) == kResultOk) {
+			now.seek(0, IBStream::kIBSeekSet, nullptr);
+			in->controller->setComponentState(&now);
+		}
+	}
+
+	// Stereo (or what it has) on the first output, and the first input of effects; event input on.
+	const int32 outBuses = in->component->getBusCount(kAudio, kOutput);
+	const int32 inBuses = in->component->getBusCount(kAudio, kInput);
+	if (effect && (outBuses < 1 || inBuses < 1)) {
+		setError("This plug-in has no audio input to put a track through.");
+		return nullptr;
+	}
+	for (int32 b = 0; b < outBuses; b++) in->component->activateBus(kAudio, kOutput, b, b == 0);
+	if (effect)
+		for (int32 b = 0; b < inBuses; b++) in->component->activateBus(kAudio, kInput, b, b == 0);
+	if (in->component->getBusCount(kEvent, kInput) > 0) in->component->activateBus(kEvent, kInput, 0, true);
+	SpeakerArrangement stereo = SpeakerArr::kStereo;
+	if (effect) {
+		std::vector<SpeakerArrangement> ins(inBuses, stereo), outs(outBuses, stereo);
+		for (int32 b = 1; b < inBuses; b++) in->processor->getBusArrangement(kInput, b, ins[b]);
+		for (int32 b = 1; b < outBuses; b++) in->processor->getBusArrangement(kOutput, b, outs[b]);
+		in->processor->setBusArrangements(ins.data(), inBuses, outs.data(), outBuses);
+	} else if (outBuses > 0)
+		in->processor->setBusArrangements(nullptr, 0, &stereo, 1);
+
+	ProcessSetup setup {effect ? kOffline : kRealtime, kSample32, block, rate};
+	if (in->processor->setupProcessing(setup) != kResultOk) {
+		setError("The plug-in refused the sound settings.");
+		return nullptr;
+	}
+	in->data.prepare(*in->component, block, kSample32);
+	in->context.sampleRate = rate;
+	in->context.tempo = 120;
+	in->context.timeSigNumerator = 4;
+	in->context.timeSigDenominator = 4;
+	in->context.state = ProcessContext::kPlaying | ProcessContext::kTempoValid | ProcessContext::kTimeSigValid | ProcessContext::kContTimeValid;
+	if (in->component->setActive(true) != kResultOk) {
+		setError("The plug-in could not be switched on.");
+		return nullptr;
+	}
+	in->processor->setProcessing(true);
+	in->processing = true;
+	in->block = block;
+	return in;
+}
+
+/// One block of an effect. The input is already in its buffers.
+bool runEffect(Instance& in, int frames, int64_t at)
+{
+	in.events.clear();
+	in.params.clearQueue();
+	in.edits.drain(in.params, true);
+	in.context.continousTimeSamples = at;
+	in.context.projectTimeSamples = at;
+	in.context.projectTimeMusic = at / in.context.sampleRate * in.context.tempo / 60;
+	in.data.numSamples = frames;
+	in.data.inputEvents = &in.events;
+	in.data.inputParameterChanges = &in.params;
+	in.data.processContext = &in.context;
+	return in.processor->process(in.data) == kResultOk;
+}
+
+void silenceInputs(Instance& in)
+{
+	for (int32 b = 0; b < in.data.numInputs; b++) {
+		in.data.inputs[b].silenceFlags = 0;
+		for (int32 c = 0; c < in.data.inputs[b].numChannels; c++)
+			if (float* x = in.data.inputs[b].channelBuffers32[c]) std::fill(x, x + in.block, 0.f);
+	}
+}
+
 } // namespace
 
 extern "C" {
@@ -326,79 +532,8 @@ void qs_vst3_stop(void)
 
 int qs_vst3_load(const char* path, const char* id)
 {
-	ensureHost();
-	if (!path || !id) {
-		setError("No plug-in given.");
-		return 0;
-	}
-	std::string err;
-	auto module = VST3::Hosting::Module::create(path, err);
-	if (!module) {
-		setError("The plug-in could not be opened: " + err);
-		return 0;
-	}
-	auto uid = VST3::UID::fromString(std::string(id));
-	if (!uid) {
-		setError("Unknown plug-in id.");
-		return 0;
-	}
-	const auto& factory = module->getFactory();
-	VST3::Hosting::ClassInfo info;
-	bool found = false;
-	for (const auto& ci : factory.classInfos()) {
-		if (ci.ID() == *uid) {
-			info = ci;
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
-		setError("That instrument is no longer in the plug-in.");
-		return 0;
-	}
-
-	auto in = std::make_shared<Instance>();
-	in->name = info.name();
-	in->module = module;
-	in->provider = owned(new PlugProvider(factory, info, true));
-	if (!in->provider->initialize()) {
-		setError("The plug-in did not start.");
-		return 0;
-	}
-	in->component = in->provider->getComponentPtr();
-	in->controller = in->provider->getControllerPtr();
-	in->processor = FUnknownPtr<IAudioProcessor>(in->component);
-	if (in->controller) in->midiMapping = FUnknownPtr<IMidiMapping>(in->controller);
-	if (!in->processor) {
-		setError("The plug-in has no audio processor.");
-		return 0;
-	}
-
-	// Stereo out (or what it has), event input on.
-	const int32 outBuses = in->component->getBusCount(kAudio, kOutput);
-	for (int32 b = 0; b < outBuses; b++) in->component->activateBus(kAudio, kOutput, b, b == 0);
-	if (in->component->getBusCount(kEvent, kInput) > 0) in->component->activateBus(kEvent, kInput, 0, true);
-	SpeakerArrangement stereo = SpeakerArr::kStereo;
-	if (outBuses > 0) in->processor->setBusArrangements(nullptr, 0, &stereo, 1);
-
-	ProcessSetup setup {kRealtime, kSample32, g_block, g_rate};
-	if (in->processor->setupProcessing(setup) != kResultOk) {
-		setError("The plug-in refused the sound settings.");
-		return 0;
-	}
-	in->data.prepare(*in->component, g_block, kSample32);
-	in->context.sampleRate = g_rate;
-	in->context.tempo = 120;
-	in->context.timeSigNumerator = 4;
-	in->context.timeSigDenominator = 4;
-	in->context.state = ProcessContext::kPlaying | ProcessContext::kTempoValid | ProcessContext::kTimeSigValid | ProcessContext::kContTimeValid;
-	if (in->component->setActive(true) != kResultOk) {
-		setError("The plug-in could not be switched on.");
-		return 0;
-	}
-	in->processor->setProcessing(true);
-	in->processing = true;
-
+	auto in = create(path, id, g_rate, g_block, false);
+	if (!in) return 0;
 	std::lock_guard<std::mutex> l(g_lock);
 	in->id = g_nextId++;
 	g_instances[in->id] = in;
@@ -410,10 +545,11 @@ void qs_vst3_unload(int instance)
 	std::shared_ptr<Instance> in;
 	{
 		std::lock_guard<std::mutex> l(g_lock);
-		auto it = g_instances.find(instance);
-		if (it == g_instances.end()) return;
+		auto& from = g_effects.count(instance) ? g_effects : g_instances;
+		auto it = from.find(instance);
+		if (it == from.end()) return;
 		in = it->second;
-		g_instances.erase(it);
+		from.erase(it);
 	}
 	if (in->editor) {
 		in->editor->close();
@@ -458,13 +594,8 @@ float qs_vst3_level(void) { return g_peak.exchange(0.f); }
 
 int qs_vst3_open_editor(int instance, const char* title)
 {
-	std::shared_ptr<Instance> in;
-	{
-		std::lock_guard<std::mutex> l(g_lock);
-		auto it = g_instances.find(instance);
-		if (it == g_instances.end()) return 0;
-		in = it->second;
-	}
+	auto in = find(instance);
+	if (!in) return 0;
 	if (in->editor) return 1;
 	if (!in->controller) {
 		setError("This plug-in has no editor.");
@@ -490,17 +621,133 @@ int qs_vst3_open_editor(int instance, const char* title)
 
 void qs_vst3_close_editor(int instance)
 {
-	std::shared_ptr<Instance> in;
-	{
-		std::lock_guard<std::mutex> l(g_lock);
-		auto it = g_instances.find(instance);
-		if (it == g_instances.end()) return;
-		in = it->second;
-	}
+	auto in = find(instance);
+	if (!in) return;
 	if (in->editor) {
 		in->editor->close();
 		in->editor = nullptr;
 	}
+}
+
+int qs_vst3_fx_load(const char* path, const char* id, double rate, int block)
+{
+	auto in = create(path, id, rate, block > 16 ? block : 512, true);
+	if (!in) return 0;
+	std::lock_guard<std::mutex> l(g_lock);
+	in->id = g_nextId++;
+	g_effects[in->id] = in;
+	return in->id;
+}
+
+int64_t qs_vst3_fx_begin(int instance, double tempo, int beats)
+{
+	auto in = find(instance);
+	if (!in) return -1;
+	std::lock_guard<std::mutex> w(in->work);
+	in->context.tempo = tempo > 0 ? tempo : 120;
+	in->context.timeSigNumerator = beats > 0 ? beats : 4;
+	in->context.state |= ProcessContext::kProjectTimeMusicValid;
+	// Off and on again: nothing of the last render rings on into this one.
+	in->processor->setProcessing(false);
+	in->component->setActive(false);
+	in->processing = false;
+	if (in->component->setActive(true) != kResultOk) {
+		setError("The plug-in could not be switched on.");
+		return -1;
+	}
+	in->processor->setProcessing(true);
+	in->processing = true;
+	const uint32 tail = in->processor->getTailSamples();
+	return tail == kInfiniteTail ? INT64_MAX : static_cast<int64_t>(tail);
+}
+
+int qs_vst3_fx_process(int instance, float* left, float* right, int64_t frames)
+{
+	auto in = find(instance);
+	if (!in || !left || !right || frames <= 0) return 0;
+	std::lock_guard<std::mutex> w(in->work);
+	if (!in->processing || in->data.numInputs < 1 || in->data.numOutputs < 1) return 0;
+	auto& ib = in->data.inputs[0];
+	auto& ob = in->data.outputs[0];
+	if (ib.numChannels < 1 || ob.numChannels < 1) return 0;
+	const int64_t late = in->processor->getLatencySamples(); // taken back out of the result
+	for (int64_t at = 0; at < frames + late; at += in->block) {
+		const int n = static_cast<int>(std::min<int64_t>(in->block, frames + late - at));
+		silenceInputs(*in);
+		const int live = static_cast<int>(std::clamp<int64_t>(frames - at, 0, n));
+		for (int i = 0; i < live; i++) {
+			if (ib.numChannels > 1) {
+				ib.channelBuffers32[0][i] = left[at + i];
+				ib.channelBuffers32[1][i] = right[at + i];
+			} else
+				ib.channelBuffers32[0][i] = (left[at + i] + right[at + i]) * 0.5f;
+		}
+		if (!runEffect(*in, n, at)) {
+			setError("The plug-in stopped working.");
+			return 0;
+		}
+		// What comes out belongs [late] samples earlier, where the input was already read.
+		for (int i = 0; i < n; i++) {
+			const int64_t to = at + i - late;
+			if (to < 0) continue;
+			const float l = ob.channelBuffers32[0][i];
+			const float r = ob.numChannels > 1 ? ob.channelBuffers32[1][i] : l;
+			left[to] = std::isfinite(l) ? l : 0.f;
+			right[to] = std::isfinite(r) ? r : 0.f;
+		}
+	}
+	return 1;
+}
+
+int qs_vst3_fx_changes(int instance)
+{
+	auto in = find(instance);
+	return in ? in->edits.count.load() : 0;
+}
+
+int64_t qs_vst3_fx_state(int instance, const uint8_t** bytes)
+{
+	auto in = find(instance);
+	if (!in || !bytes) return -1;
+	std::unique_lock<std::mutex> w(in->work, std::try_to_lock);
+	if (!w.owns_lock()) return -1; // rendering: ask again later
+	if (in->edits.waiting() && in->processing) { // the knobs turned reach the component first
+		silenceInputs(*in);
+		runEffect(*in, std::min(64, in->block), 0);
+	}
+	MemoryStream a, b;
+	if (in->component->getState(&a) != kResultOk) return -1;
+	if (in->controller) in->controller->getState(&b);
+	const uint32_t n = static_cast<uint32_t>(a.getSize());
+	in->state.clear();
+	for (int i = 0; i < 4; i++) in->state.push_back(static_cast<uint8_t>(n >> (8 * i)));
+	in->state.insert(in->state.end(), a.getData(), a.getData() + a.getSize());
+	in->state.insert(in->state.end(), b.getData(), b.getData() + b.getSize());
+	*bytes = in->state.data();
+	return static_cast<int64_t>(in->state.size());
+}
+
+int qs_vst3_fx_set_state(int instance, const uint8_t* bytes, int64_t size)
+{
+	auto in = find(instance);
+	if (!in || !bytes || size < 4) return 0;
+	uint32_t n = 0;
+	for (int i = 0; i < 4; i++) n |= static_cast<uint32_t>(bytes[i]) << (8 * i);
+	if (n > size - 4) return 0;
+	std::lock_guard<std::mutex> w(in->work);
+	auto* from = const_cast<uint8_t*>(bytes) + 4;
+	MemoryStream a(from, n);
+	if (in->component->setState(&a) != kResultOk) return 0;
+	in->edits.forget();
+	if (in->controller) {
+		a.seek(0, IBStream::kIBSeekSet, nullptr);
+		in->controller->setComponentState(&a);
+		if (size - 4 > n) {
+			MemoryStream b(from + n, size - 4 - n);
+			in->controller->setState(&b);
+		}
+	}
+	return 1;
 }
 
 const char* qs_vst3_error(void) { return g_error.c_str(); }

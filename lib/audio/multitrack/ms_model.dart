@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import '../keys/keys_fx.dart';
 
 /// The Record Studio's song: audio tracks on a timeline, recorded over each other with a click.
@@ -15,6 +17,9 @@ class MsProject {
     this.snap = true,
     this.latencyMs = 0,
     this.master = 0.9,
+    this.punch = false,
+    this.punchIn = 0,
+    this.punchOut = 0,
     List<MsTrack>? tracks,
     List<MsTake>? takes,
   })  : tracks = tracks ?? [],
@@ -43,6 +48,13 @@ class MsProject {
   double latencyMs;
 
   double master;
+
+  /// Punch in and out: recording keeps only what is played between [punchIn] and [punchOut].
+  /// The two are equal until set once.
+  bool punch;
+  int punchIn;
+  int punchOut;
+
   final List<MsTrack> tracks;
 
   /// Every recording or import, kept on disk; clips play parts of them.
@@ -75,6 +87,9 @@ class MsProject {
         'snap': snap,
         'latency_ms': latencyMs,
         'master': master,
+        'punch': punch,
+        'punch_in': punchIn,
+        'punch_out': punchOut,
         'tracks': [for (final t in tracks) t.toJson()],
         'takes': [for (final t in takes) t.toJson()],
       };
@@ -90,6 +105,9 @@ class MsProject {
         snap: j['snap'] != false,
         latencyMs: ((j['latency_ms'] as num?)?.toDouble() ?? 0).clamp(-500, 500).toDouble(),
         master: ((j['master'] as num?)?.toDouble() ?? 0.9).clamp(0, 1.5).toDouble(),
+        punch: j['punch'] == true && ((j['punch_out'] as num?) ?? 0) > ((j['punch_in'] as num?) ?? 0),
+        punchIn: max(0, (j['punch_in'] as num?)?.toInt() ?? 0),
+        punchOut: max(0, (j['punch_out'] as num?)?.toInt() ?? 0),
         tracks: [for (final t in (j['tracks'] as List? ?? const [])) if (t is Map) MsTrack.fromJson(t)],
         takes: [for (final t in (j['takes'] as List? ?? const [])) if (t is Map) MsTake.fromJson(t)],
       );
@@ -121,8 +139,10 @@ class MsTrack {
     this.solo = false,
     this.input = 0,
     KeysFx? fx,
+    List<MsPlugin>? plugins,
     List<MsClip>? clips,
   })  : fx = fx ?? KeysFx(),
+        plugins = plugins ?? [],
         clips = clips ?? [];
 
   final String id;
@@ -138,6 +158,9 @@ class MsTrack {
   /// The channel of the input it records (from 0), on interfaces with several.
   int input;
   KeysFx fx;
+
+  /// Effect plug-ins, after [fx], in order.
+  final List<MsPlugin> plugins;
   final List<MsClip> clips;
 
   Map<String, dynamic> toJson() => {
@@ -150,6 +173,7 @@ class MsTrack {
         'solo': solo,
         'input': input,
         'fx': fx.toJson(),
+        if (plugins.isNotEmpty) 'plugins': [for (final x in plugins) x.toJson()],
         'clips': [for (final c in clips) c.toJson()],
       };
 
@@ -163,7 +187,35 @@ class MsTrack {
         solo: j['solo'] == true,
         input: ((j['input'] as num?)?.toInt() ?? 0).clamp(0, 63),
         fx: j['fx'] is Map ? KeysFx.fromJson(j['fx'] as Map) : null,
+        plugins: [for (final x in (j['plugins'] as List? ?? const [])) if (x is Map) MsPlugin.fromJson(x)],
         clips: [for (final c in (j['clips'] as List? ?? const [])) if (c is Map) MsClip.fromJson(c)],
+      );
+}
+
+/// An effect plug-in (VST3) on a track.
+class MsPlugin {
+  MsPlugin({required this.id, required this.path, required this.classId, required this.name, this.vendor = '', this.on = true, this.state});
+
+  final String id;
+  final String path;
+  final String classId;
+  final String name;
+  final String vendor;
+  bool on;
+
+  /// Its settings: the name of a file in the song's folder; null as the plug-in comes.
+  String? state;
+
+  Map<String, dynamic> toJson() => {'id': id, 'path': path, 'class': classId, 'name': name, 'vendor': vendor, 'on': on, if (state != null) 'state': state};
+
+  factory MsPlugin.fromJson(Map j) => MsPlugin(
+        id: '${j['id']}',
+        path: '${j['path']}',
+        classId: '${j['class']}',
+        name: '${j['name'] ?? 'Plug-in'}',
+        vendor: '${j['vendor'] ?? ''}',
+        on: j['on'] != false,
+        state: j['state'] as String?,
       );
 }
 

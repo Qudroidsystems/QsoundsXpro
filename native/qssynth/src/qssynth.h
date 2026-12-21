@@ -92,7 +92,8 @@ enum {
 
 	/* The effects rack: QS_FX_SLOTS slots, each at QS_FX + slot * QS_FX_STRIDE + field, before the
 	   delay and reverb. Type: 0 off, 1 phaser, 2 flanger, 3 chorus, 4 rotary speaker,
-	   5 distortion, 6 EQ, 7 frequency shifter, 8 ring modulator, 9 tape, 10 resonator. Mix 0..1 and four knobs A..D, all 0..1:
+	   5 distortion, 6 EQ, 7 frequency shifter, 8 ring modulator, 9 tape, 10 resonator, 11 spring
+	   reverb, 12 combulator, 13 bit crusher, 14 limiter. Mix 0..1 and four knobs A..D, all 0..1:
 	     phaser      A rate, B depth, C feedback, D stages (4, 8 or 12)
 	     flanger     A rate, B depth, C feedback (0.5 = none, below: negative), D delay
 	     chorus      A rate, B depth, C width, D delay
@@ -105,7 +106,13 @@ enum {
 	     ring mod    A frequency (20 Hz .. 5 kHz), B shape (sine .. square), C stereo
 	     tape        A drive, B wow and flutter, C tone, D hiss
 	     resonator   A pitch (55 Hz .. 1.76 kHz), B resonance, C spread of its three notes
-	                 (0 = one note, 0.5 = fifth and octave) */
+	                 (0 = one note, 0.5 = fifth and octave)
+	     spring      A decay, B tone, C chirp, D spring length
+	     combulator  A pitch (55 Hz .. 1.76 kHz), B feedback, C spread (0.5 = a fifth and an
+	                 octave up), D tone
+	     crusher     A fewer bits (16 .. 2), B lower sample rate (down to 500 Hz), C tone, D output
+	     limiter     A drive (0 .. +24 dB into a -1 dB ceiling), B release, C width (0 mono,
+	                 0.5 as it was, 1 twice as wide), D output (0.5 = unchanged) */
 	QS_FX = 160, QS_FX_STRIDE = 8,
 	QS_FX_TYPE = 0, QS_FX_MIX = 1, QS_FX_A = 2, QS_FX_B = 3, QS_FX_C = 4, QS_FX_D = 5,
 

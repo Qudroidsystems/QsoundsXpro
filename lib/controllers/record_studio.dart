@@ -14,6 +14,7 @@ import '../audio/keys/keys_fx.dart';
 import '../audio/multitrack/ms_dsp.dart';
 import '../audio/multitrack/ms_model.dart';
 import '../audio/multitrack/ms_native.dart';
+import '../audio/multitrack/ms_vst.dart';
 import '../audio/music_player.dart';
 import '../audio/pattern.dart';
 import '../audio/recorder.dart';
@@ -34,7 +35,13 @@ import 'player.dart';
 /// once from an interface's inputs, the player can hear themself through the effects, and the song
 /// plays from that engine while recording. Elsewhere one track records with the `record` package.
 class RecordStudio extends GetxService {
-  RecordStudio({MsEngine? engine}) : engine = engine ?? MsNative.instance;
+  RecordStudio({MsEngine? engine, MsFxHost? plugins}) : engine = engine ?? MsNative.instance {
+    final host = plugins ?? MsVst3.instance;
+    if (host != null) rack = MsRack(host, folder: _dir, onChanged: _pluginTurned, onProblem: (m) => problem.value = m);
+  }
+
+  /// The tracks' effect plug-ins, where they can be used (Mac and Windows with native/qsvst3).
+  MsRack? rack;
 
   /// The native recording engine, where there is one.
   final MsEngine? engine;
@@ -84,6 +91,12 @@ class RecordStudio extends GetxService {
 
   /// Where the takes being recorded started, and their outlines so far, by track.
   final RxInt recFrom = 0.obs;
+
+  /// Where they end by themselves (punch out), or null.
+  final RxnInt recTo = RxnInt();
+
+  /// Where the song started rolling for them.
+  int _rollFrom = 0;
   final Map<String, List<double>> livePeaks = {};
 
   final RxList<InputDevice> inputs = <InputDevice>[].obs;
@@ -95,7 +108,7 @@ class RecordStudio extends GetxService {
   static const peakEvery = 256;
 
   /// Each track's mixed audio, with the key it was made from.
-  final Map<String, (String, Float32List)> _mixed = {};
+  final Map<String, (String, MsSound)> _mixed = {};
 
   final List<String> _undo = [];
   final List<String> _redo = [];
@@ -167,6 +180,7 @@ class RecordStudio extends GetxService {
     selectedClip.value = null;
     selectedTrack.value = p.tracks.firstOrNull?.id;
     armed.assignAll([?p.tracks.firstOrNull?.id]);
+    _keepPlugins();
     unawaited(_syncEngine());
     playhead.value = 0;
     version.value++;
@@ -241,6 +255,7 @@ class RecordStudio extends GetxService {
 
   void _changed({bool remix = true}) {
     _save();
+    _keepPlugins();
     version.value++;
     if (remix && playing.value && !recording.value) {
       _restart?.cancel();
@@ -420,6 +435,128 @@ class RecordStudio extends GetxService {
     track(id)?.input = max(0, channel);
     _changed(remix: false);
     unawaited(_syncEngine());
+  }
+
+  // ------------------------------------------------------------------ plug-ins
+
+  void _keepPlugins() => unawaited(rack?.keep({for (final t in p.tracks) for (final x in t.plugins) x.id}));
+
+  (MsTrack, MsPlugin)? _plugin(String id) {
+    for (final t in p.tracks) {
+      for (final x in t.plugins) {
+        if (x.id == id) return (t, x);
+      }
+    }
+    return null;
+  }
+
+  void addPlugin(String trackId, {required String path, required String classId, required String name, String vendor = ''}) {
+    final t = track(trackId);
+    if (t == null || rack == null) return;
+    edit(() => t.plugins.add(MsPlugin(id: DrumPattern.newId(), path: path, classId: classId, name: name, vendor: vendor)));
+  }
+
+  void removePlugin(String id) {
+    final x = _plugin(id);
+    if (x != null) edit(() => x.$1.plugins.remove(x.$2));
+  }
+
+  void togglePlugin(String id) {
+    final x = _plugin(id);
+    if (x != null) edit(() => x.$2.on = !x.$2.on);
+  }
+
+  /// Moves a plug-in one place earlier in its track's chain.
+  void raisePlugin(String id) {
+    final x = _plugin(id);
+    final i = x == null ? 0 : x.$1.plugins.indexOf(x.$2);
+    if (x != null && i > 0) edit(() => x.$1.plugins.insert(i - 1, x.$1.plugins.removeAt(i)));
+  }
+
+  /// Opens the plug-in's own window. What is changed there is heard after a moment.
+  Future<void> openPlugin(String id) async {
+    final x = _plugin(id);
+    if (x != null) await rack?.openEditor(x.$2, '${x.$2.name} · ${x.$1.name}');
+  }
+
+  void _pluginTurned(String id, String state) {
+    final x = _plugin(id);
+    if (x != null) edit(() => x.$2.state = state);
+  }
+
+  // ------------------------------------------------------------------ punch in and out
+
+  /// Turns punch in/out on or off. The first time, it goes around the selected clip, or the bar
+  /// at the playhead.
+  void togglePunch() {
+    if (recording.value || _startingRec) return;
+    if (!p.punch && p.punchOut <= p.punchIn) {
+      final c = clip(selectedClip.value)?.$2;
+      final bar = max(0, playhead.value) ~/ p.samplesPerBar * p.samplesPerBar;
+      p.punchIn = c?.start ?? bar;
+      p.punchOut = c?.end ?? bar + p.samplesPerBar;
+    }
+    p.punch = !p.punch;
+    _changed(remix: false);
+  }
+
+  /// Punch in and out at the selected clip's edges.
+  void punchClip() {
+    final c = clip(selectedClip.value)?.$2;
+    if (c == null || recording.value || _startingRec) return;
+    setPunch(c.start, c.end);
+    p.punch = true;
+    _changed(remix: false);
+  }
+
+  static const _minPunch = rate ~/ 4;
+
+  /// Moves the punch points (at least a quarter of a second apart); [done] at the end of a drag.
+  void setPunch(int from, int to, {bool done = false}) {
+    if (recording.value || _startingRec) return;
+    p.punchIn = max(0, from);
+    p.punchOut = max(p.punchIn + _minPunch, to);
+    done ? _changed(remix: false) : version.value++;
+  }
+
+  /// Where recording rolls from: the playhead, or a bar before the punch in if it is past that.
+  int _startOfRecording() {
+    final at = max(0, playhead.value);
+    if (!p.punch) return at;
+    return at < p.punchIn ? at : max(0, p.punchIn - p.samplesPerBar);
+  }
+
+  /// The clip of a take of [length] samples whose sample [lead] goes with the roll's first; null
+  /// when nothing (much) was recorded.
+  MsClip? _clipOfTake(String takeId, int length, int lead) {
+    final start = recFrom.value, end = recTo.value;
+    final offset = max(0, lead) + start - _rollFrom;
+    var n = length - offset;
+    if (end != null) n = min(n, end - start);
+    if (n < rate ~/ 10) return null;
+    return MsClip(id: DrumPattern.newId(), takeId: takeId, start: start, offset: offset, length: n, fadeIn: 64, fadeOut: 64);
+  }
+
+  /// True once everything up to the punch out must be in the file, whatever the delay.
+  bool get _punchedOut {
+    final end = recTo.value;
+    return end != null && playhead.value > end + (max(0.0, latencyMs) * rate / 1000).round() + rate ~/ 4;
+  }
+
+  /// [m] without what is being replaced, for a track recorded on with punch in and out.
+  MsSound _underPunch(String trackId, MsSound m) {
+    final from = recFrom.value, to = recTo.value;
+    if (to == null || !_recFiles.containsKey(trackId) || m.length <= from) return m;
+    Float32List cut(Float32List x) {
+      final y = Float32List.fromList(x);
+      const fade = 256;
+      for (var i = max(0, from - fade); i < min(y.length, to + fade); i++) {
+        y[i] *= i < from ? (from - i) / fade : (i < to ? 0 : (i - to) / fade);
+      }
+      return y;
+    }
+
+    return MsSound(cut(m.left), m.right == null ? null : cut(m.right!));
   }
 
   void selectTrack(String id) => selectedTrack.value = id;
@@ -707,11 +844,18 @@ class RecordStudio extends GetxService {
 
   // ------------------------------------------------------------------ mixing
 
-  String _keyOf(MsTrack t) => jsonEncode([for (final c in t.clips) c.toJson()..remove('alts')]) + jsonEncode(t.fx.toJson());
+  String _keyOf(MsTrack t) => jsonEncode([for (final c in t.clips) c.toJson()..remove('alts')]) + jsonEncode(t.fx.toJson()) + _pluginKey(t);
+
+  String _pluginKey(MsTrack t) {
+    final on = _pluginsOf(t);
+    return on.isEmpty ? '' : jsonEncode([p.bpm, p.beatsPerBar, for (final x in on) x.toJson()]);
+  }
+
+  List<MsPlugin> _pluginsOf(MsTrack t) => rack == null ? const [] : [for (final x in t.plugins) if (x.on) x];
 
   /// Each track's audio with its effects, mixed again only where something changed.
-  Future<Map<String, Float32List>> _mixTracks() async {
-    final out = <String, Float32List>{};
+  Future<Map<String, MsSound>> _mixTracks() async {
+    final out = <String, MsSound>{};
     for (final t in List.of(p.tracks)) {
       if (t.clips.isEmpty) continue;
       final key = _keyOf(t);
@@ -731,7 +875,9 @@ class RecordStudio extends GetxService {
         len = max(len, c.end);
       }
       final clips = [for (final c in t.clips) c.toJson()..remove('alts')];
-      final done = await compute(MsDsp.renderTrackJob, (clips, audio, t.fx.toJson(), len));
+      final plugins = [for (final x in _pluginsOf(t)) MsPlugin.fromJson(x.toJson())], bpm = p.bpm, beats = p.beatsPerBar;
+      final dry = await compute(MsDsp.renderTrackJob, (clips, audio, t.fx.toJson(), len));
+      final done = plugins.isEmpty ? MsSound(dry) : await rack!.render(plugins, dry, bpm, beats);
       _mixed[t.id] = (key, done);
       out[t.id] = done;
     }
@@ -748,9 +894,17 @@ class RecordStudio extends GetxService {
         final m = mixed[t.id];
         final v = effectiveVolume(t);
         if (m == null || v <= 0) continue;
-        bufs.add(m);
-        vols.add(v / max(0.0001, p.master));
-        pans.add(t.pan);
+        final gain = v / max(0.0001, p.master), right = m.right;
+        if (right == null) {
+          bufs.add(m.left);
+          vols.add(gain);
+          pans.add(t.pan);
+        } else {
+          final a = (t.pan.clamp(-1.0, 1.0) + 1) * pi / 4;
+          bufs.addAll([m.left, right]);
+          vols.addAll([gain * cos(a), gain * sin(a)]);
+          pans.addAll([-1, 1]);
+        }
       }
       if (bufs.isEmpty) return null;
       final lr = await compute(MsDsp.mixJob, (bufs, vols, pans, p.master));
@@ -823,10 +977,22 @@ class RecordStudio extends GetxService {
       voices.add(('click', ch));
       handles.add(ch);
       for (final t in p.tracks) {
-        final m = mixed[t.id];
+        var m = mixed[t.id];
         if (m == null || m.length <= start) continue;
-        final buf = Float32List(_countIn + m.length - start)..setRange(_countIn, _countIn + m.length - start, m, start);
-        final src = await _sl.loadMem('rs_${t.id}_${DateTime.now().microsecondsSinceEpoch}.wav', Wav.encode(buf, rate, channels: 1));
+        if (recording.value) m = _underPunch(t.id, m);
+        final frames = _countIn + m.length - start, right = m.right;
+        final Uint8List wav;
+        if (right == null) {
+          wav = Wav.encode(Float32List(frames)..setRange(_countIn, frames, m.left, start), rate, channels: 1);
+        } else {
+          final lr = Float32List(frames * 2);
+          for (var i = _countIn, j = start; i < frames; i++, j++) {
+            lr[i * 2] = m.left[j];
+            lr[i * 2 + 1] = right[j];
+          }
+          wav = MsDsp.wavStereo(lr);
+        }
+        final src = await _sl.loadMem('rs_${t.id}_${DateTime.now().microsecondsSinceEpoch}.wav', wav);
         sources.add(src);
         if (await overtaken()) return;
         final h = await _sl.play(src, paused: true, volume: effectiveVolume(t), pan: t.pan);
@@ -874,10 +1040,12 @@ class RecordStudio extends GetxService {
         return;
       }
       playhead.value = _playFrom - _countIn + max(0, e.position);
+      if (recording.value && _punchedOut) unawaited(stopRecording());
       return;
     }
     final at = _playFrom - _countIn + (_clock.elapsedMicroseconds * rate / 1e6).round();
     playhead.value = at;
+    if (recording.value && _punchedOut) unawaited(stopRecording());
     if (!recording.value && at > _playEnd + rate ~/ 2) {
       final back = _playFrom;
       stop().then((_) => playhead.value = back);
@@ -900,7 +1068,12 @@ class RecordStudio extends GetxService {
       final t = track(id);
       if (t == null) return;
       final (l, r) = _gains(t);
-      e.songGain(i, l, r);
+      if (i.$2 == null) {
+        e.songGain(i.$1, l, r);
+      } else {
+        e.songGain(i.$1, l, 0);
+        e.songGain(i.$2!, 0, r);
+      }
     });
     _applySlots();
   }
@@ -1007,7 +1180,9 @@ class RecordStudio extends GetxService {
   bool _engineOpen = false;
   String _openFor = '';
   bool _nativeRoll = false;
-  final Map<String, int> _nativeTracks = {};
+
+  /// The engine's track of each of ours; two for stereo ones, left and right.
+  final Map<String, (int, int?)> _nativeTracks = {};
   Timer? _meter;
   Future<void> _engineJobs = Future.value();
 
@@ -1098,8 +1273,17 @@ class RecordStudio extends GetxService {
       final a = e.level(i);
       final v = a <= 0.001 ? 0.0 : (1 + 20 * log(a) / ln10 / 60).clamp(0.0, 1.0);
       levels[armed[i]] = v;
-      if (recording.value && playhead.value >= recFrom.value) (livePeaks[armed[i]] ??= []).add(v);
+      if (_inTake) (livePeaks[armed[i]] ??= []).add(v);
     }
+  }
+
+  /// The playhead is where the takes being recorded are.
+  bool get _inTake => recording.value && playhead.value >= recFrom.value && playhead.value <= (recTo.value ?? playhead.value);
+
+  void _setTakeRange(int from) {
+    _rollFrom = from;
+    recFrom.value = p.punch ? p.punchIn : from;
+    recTo.value = p.punch ? p.punchOut : null;
   }
 
   Future<bool> _until(bool Function() done, {int ms = 4000}) async {
@@ -1127,30 +1311,32 @@ class RecordStudio extends GetxService {
       final mixed = await _mixTracks();
       if (!await _until(() => e.ready || e.lost) || e.lost) throw 'The sound card did not start. Check the input and try again.';
       if (run != _playRun) return;
-      final from = max(0, playhead.value);
+      final from = _startOfRecording();
+      _setTakeRange(from);
       final bars = p.countInBars;
       final click = MsDsp.click(bpm: p.bpm, beatsPerBar: p.beatsPerBar, from: from, length: p.samplesPerBar, countInBars: bars, volume: p.clickVolume, clickOn: p.click);
       e.songClear();
       _nativeTracks.clear();
       _countIn = click.length - p.samplesPerBar;
       e.songClick(click, _countIn);
-      for (final t in p.tracks) {
-        final m = mixed[t.id];
-        if (m == null || m.length <= from) continue;
-        final (l, r) = _gains(t);
-        _nativeTracks[t.id] = e.songTrack(m, l, r);
-      }
       for (final t in tracks) {
         final path = '${dir.path}${Platform.pathSeparator}${DrumPattern.newId()}.wav';
         _recFiles[t.id] = path;
         if (!e.file(armed.indexOf(t.id), path)) throw e.error;
+      }
+      for (final t in p.tracks) {
+        var m = mixed[t.id];
+        if (m == null || m.length <= from) continue;
+        m = _underPunch(t.id, m);
+        final (l, r) = _gains(t);
+        final right = m.right;
+        _nativeTracks[t.id] = right == null ? (e.songTrack(m.left, l, r), null) : (e.songTrack(m.left, l, 0), e.songTrack(right, 0, r));
       }
       if (!e.record(true)) throw 'The recording could not start.';
       going = true;
       if (!await _until(() => e.written > 0 || e.lost) || e.lost) throw 'Nothing comes in from this input. Check it and try again.';
       if (run != _playRun) return;
       _playFrom = from;
-      recFrom.value = from;
       livePeaks.clear();
       _nativeRoll = true;
       e.roll(from);
@@ -1185,7 +1371,7 @@ class RecordStudio extends GetxService {
     final ok = e.record(false);
     final dropped = e.dropped;
     final files = Map.of(_recFiles);
-    final from = recFrom.value;
+    final from = _rollFrom;
     await _stopVoices();
     playhead.value = from;
     try {
@@ -1193,18 +1379,18 @@ class RecordStudio extends GetxService {
       for (final MapEntry(key: trackId, value: path) in files.entries) {
         final t = track(trackId);
         final mono = t == null || !rolled ? null : WavReader.mono(await File(path).readAsBytes());
-        final k0 = max(0, lead);
-        if (t == null || mono == null || mono.length - k0 < rate ~/ 10) {
-          await File(path).delete(); // stopped during the count-in
+        final id = DrumPattern.newId();
+        final c = mono == null ? null : _clipOfTake(id, mono.length, lead);
+        if (t == null || mono == null || c == null) {
+          await File(path).delete(); // stopped before the take began
           continue;
         }
-        final id = DrumPattern.newId();
         _audio[id] = mono;
         peaks[id] = MsDsp.peaks(mono, per: peakEvery);
         done.add((
           t,
           MsTake(id: id, name: _takeName(t), path: path, length: mono.length),
-          MsClip(id: DrumPattern.newId(), takeId: id, start: from, offset: k0, length: mono.length - k0, fadeIn: 64, fadeOut: 64),
+          c,
         ));
       }
       if (done.isNotEmpty) {
@@ -1305,7 +1491,8 @@ class RecordStudio extends GetxService {
     await _quietOthers();
     if (!await _rec.hasPermission()) throw 'Microphone access is needed to record. Allow it in the system settings.';
     final path = '${(await _dir()).path}${Platform.pathSeparator}${DrumPattern.newId()}.wav';
-    final from = max(0, playhead.value);
+    final from = _startOfRecording();
+    _setTakeRange(from);
     await _rec.start(
       RecordConfig(encoder: AudioEncoder.wav, sampleRate: rate, numChannels: 1, device: input.value, autoGain: false, echoCancel: false, noiseSuppress: false),
       path: path,
@@ -1313,14 +1500,13 @@ class RecordStudio extends GetxService {
     _recWall = DateTime.now();
     _playWall = null;
     _recFiles[t.id] = path;
-    recFrom.value = from;
     livePeaks.clear();
     recording.value = true;
     final id = t.id;
     _amp = _rec.onAmplitudeChanged(const Duration(milliseconds: 50)).listen((a) {
       final v = ((a.current + 60) / 60).clamp(0.0, 1.0);
       levels[id] = v;
-      if (playhead.value >= recFrom.value) (livePeaks[id] ??= []).add(v);
+      if (_inTake) (livePeaks[id] ??= []).add(v);
     });
     try {
       await play(from: from, countIn: p.countInBars > 0);
@@ -1333,15 +1519,24 @@ class RecordStudio extends GetxService {
     }
   }
 
+  bool _stoppingRec = false;
+
   Future<void> stopRecording() async {
     if (!recording.value) return;
     final e = engine;
     if (e != null) return _stopNative(e);
-    final made = await _rec.stop();
-    await _amp?.cancel();
-    recording.value = false;
+    if (_stoppingRec) return;
+    _stoppingRec = true;
+    final String? made;
+    try {
+      made = await _rec.stop();
+      await _amp?.cancel();
+    } finally {
+      _stoppingRec = false;
+      recording.value = false;
+    }
     levels.clear();
-    final from = recFrom.value;
+    final from = _rollFrom;
     final trackId = _recFiles.keys.firstOrNull, rolled = _playWall;
     final path = made ?? _recFiles[trackId];
     _recFiles.clear();
@@ -1357,15 +1552,14 @@ class RecordStudio extends GetxService {
       if (info != null && info.sampleRate != rate) mono = WavReader.resample(mono, info.sampleRate, rate);
       // The file starts when the recorder did; the song (after the count-in) a little later.
       final lead = (rolled.difference(_recWall).inMicroseconds * rate / 1e6).round() + _countIn + (p.latencyMs * rate / 1000).round();
-      final k0 = max(0, lead);
-      if (mono.length - k0 < rate ~/ 10) return; // stopped during the count-in
       final id = DrumPattern.newId();
+      final c = _clipOfTake(id, mono.length, lead);
+      if (c == null) return; // stopped before the take began
       await File(path).rename('${(await _dir()).path}${Platform.pathSeparator}$id.wav');
       final newPath = '${(await _dir()).path}${Platform.pathSeparator}$id.wav';
       _audio[id] = mono;
       peaks[id] = MsDsp.peaks(mono, per: peakEvery);
       final take = MsTake(id: id, name: _takeName(t), path: newPath, length: mono.length);
-      final c = MsClip(id: DrumPattern.newId(), takeId: id, start: from, offset: k0, length: mono.length - k0, fadeIn: 64, fadeOut: 64);
       edit(() {
         p.takes.add(take);
         _place(t, c);
@@ -1383,6 +1577,7 @@ class RecordStudio extends GetxService {
     _stopVoices();
     _meter?.cancel();
     if (_engineOpen) engine?.close();
+    rack?.dispose();
     _rec.dispose();
     super.onClose();
   }

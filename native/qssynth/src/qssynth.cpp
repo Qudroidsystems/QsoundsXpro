@@ -561,7 +561,7 @@ struct Hilbert {
 	}
 };
 
-constexpr int kFxTypes = 10;
+constexpr int kFxTypes = 14;
 
 struct FxSlot {
 	int type = 0;
@@ -582,8 +582,25 @@ struct FxSlot {
 	float ringPhase = 0, wowPhase = 0, flutterPhase = 0;
 	uint32_t hissSeed = 0x1234567;
 	Svf res[3][2];
+	// spring reverb: a loop per side with a chain of all-passes that makes the chirp
+	static constexpr int kSpringStages = 24;
+	std::vector<float> spring[2];
+	int springPos = 0;
+	float springAp[2][kSpringStages] = {}, springLp[2] = {};
+	// combulator
+	std::vector<float> comb[3][2];
+	int combPos = 0;
+	float combLp[3][2] = {};
+	// bit crusher, limiter
+	float crushHold[2] = {}, crushPhase = 1, crushLp[2] = {}, crushEnv = 0, limGain = 1;
 
-	void init(double rate) { md.init(static_cast<int>(rate * 0.05) + 8); }
+	void init(double rate)
+	{
+		md.init(static_cast<int>(rate * 0.05) + 8);
+		for (auto& s : spring) s.assign(static_cast<size_t>(rate * 0.11) + 8, 0.f);
+		for (auto& c : comb)
+			for (auto& s : c) s.assign(static_cast<size_t>(rate / 50) + 8, 0.f);  // down to 55 Hz
+	}
 	void reset()
 	{
 		for (auto& c : apState)
@@ -595,6 +612,17 @@ struct FxSlot {
 		for (auto& e : eq) e = Biquad{};
 		hil[0] = hil[1] = Hilbert{};
 		for (auto& f : res) f[0] = f[1] = Svf{};
+		for (auto& s : spring) std::fill(s.begin(), s.end(), 0.f);
+		for (auto& c : springAp)
+			for (auto& x : c) x = 0;
+		springLp[0] = springLp[1] = 0;
+		for (auto& c : comb)
+			for (auto& s : c) std::fill(s.begin(), s.end(), 0.f);
+		for (auto& c : combLp) c[0] = c[1] = 0;
+		crushHold[0] = crushHold[1] = crushLp[0] = crushLp[1] = 0;
+		crushPhase = 1;
+		crushEnv = 0;
+		limGain = 1;
 	}
 
 	// One block, in place. p: mix, a, b, c, d.
@@ -793,6 +821,99 @@ struct FxSlot {
 					}
 					x[i] = x[i] * (1 - mix) + std::tanh(y * boost * 0.7f) * mix;
 				}
+			break;
+		}
+		case 11: {  // spring reverb: a loop per side, through all-passes that spread the highs (the "boing")
+			const int size = static_cast<int>(spring[0].size());
+			const float fb = 0.55f + a * 0.42f;
+			const float lpC = 1.f - std::exp(-2 * kPi * (1200.f * std::pow(8.f, b)) / fr);  // 1.2 .. 9.6 kHz
+			const float g = 0.35f + c * 0.5f;
+			const float len[2] = {(0.03f + d * 0.06f) * fr, (0.03f + d * 0.06f) * fr * 1.13f};
+			for (int i = 0; i < n; i++) {
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float rp = springPos - std::clamp(len[ch], 2.f, static_cast<float>(size - 2));
+					if (rp < 0) rp += size;
+					const int k = static_cast<int>(rp);
+					const float f = rp - k;
+					float y = spring[ch][k] + (spring[ch][(k + 1) % size] - spring[ch][k]) * f;
+					for (int s = 0; s < kSpringStages; s++) {  // first-order all-passes
+						const float v = y - g * springAp[ch][s];
+						y = springAp[ch][s] + g * v;
+						springAp[ch][s] = v;
+					}
+					springLp[ch] += (y - springLp[ch]) * lpC;
+					spring[ch][springPos] = std::tanh(x[i] * 0.6f + springLp[ch] * fb);
+					x[i] = x[i] * (1 - mix) + springLp[ch] * mix;
+				}
+				if (++springPos >= size) springPos = 0;
+			}
+			break;
+		}
+		case 12: {  // combulator: three tuned combs that feed back
+			const int size = static_cast<int>(comb[0][0].size());
+			const float hz = 55.f * std::pow(32.f, a);
+			const float fb = b * 0.97f;
+			const float ratio[3] = {1, 1 + c * 0.5f, 1 + c};
+			const float lpC = 1.f - std::exp(-2 * kPi * (800.f * std::pow(20.f, d)) / fr);  // 0.8 .. 16 kHz
+			const float trim = (1 - fb) * 1.6f + 0.08f;
+			for (int i = 0; i < n; i++) {
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					float y = 0;
+					for (int v = 0; v < 3; v++) {
+						auto& buf = comb[v][ch];
+						float rp = combPos - std::clamp(fr / (hz * ratio[v]), 2.f, static_cast<float>(size - 2));
+						if (rp < 0) rp += size;
+						const int k = static_cast<int>(rp);
+						const float f = rp - k;
+						const float o = buf[k] + (buf[(k + 1) % size] - buf[k]) * f;
+						combLp[v][ch] += (o - combLp[v][ch]) * lpC;
+						buf[combPos] = x[i] + combLp[v][ch] * fb;
+						y += o;
+					}
+					x[i] = x[i] * (1 - mix) + std::tanh(y * trim / 3 * 1.5f) * mix;
+				}
+				if (++combPos >= size) combPos = 0;
+			}
+			break;
+		}
+		case 13: {  // bit crusher: fewer levels, a lower sample rate, then a tone control. The levels
+			// follow the sound's own loudness, so a quiet note is crushed too, not cut to silence.
+			const float envRel = std::exp(-1.f / (0.2f * fr));
+			const float levels = std::pow(2.f, 16.f - a * 14.f);  // 16 .. 2 bits
+			const float step = std::min(1.f, 500.f * std::pow(fr / 500.f, 1 - b) / fr);  // full rate .. 500 Hz
+			const float lpC = 1.f - std::exp(-2 * kPi * (1000.f * std::pow(20.f, c)) / fr);
+			const float out = std::pow(10.f, (d - 0.5f) * 24.f / 20.f);
+			for (int i = 0; i < n; i++) {
+				crushPhase += step;
+				const bool take = crushPhase >= 1;
+				if (take) crushPhase -= 1;
+				const float peak = std::max(std::fabs(L[i]), std::fabs(R[i]));
+				crushEnv = peak > crushEnv ? peak : crushEnv * envRel;
+				const float scale = std::clamp(crushEnv, 1.f / 64, 4.f);
+				for (int ch = 0; ch < 2; ch++) {
+					float* x = ch ? R : L;
+					if (take) crushHold[ch] = std::round(std::clamp(x[i] / scale, -1.f, 1.f) * levels / 2) / (levels / 2) * scale;
+					crushLp[ch] += (crushHold[ch] - crushLp[ch]) * lpC;
+					x[i] = x[i] * (1 - mix) + crushLp[ch] * out * mix;
+				}
+			}
+			break;
+		}
+		case 14: {  // limiter: louder without going over, and the stereo width
+			const float drive = std::pow(10.f, a * 24.f / 20.f), ceiling = 0.89f;  // -1 dB
+			const float rel = std::exp(-1.f / ((0.01f + b * 0.49f) * fr));
+			const float out = std::pow(10.f, (d - 0.5f) * 24.f / 20.f);
+			for (int i = 0; i < n; i++) {
+				const float m = (L[i] + R[i]) * 0.5f, s = (L[i] - R[i]) * 0.5f * c * 2;
+				const float l = (m + s) * drive, r = (m - s) * drive;
+				const float peak = std::max(std::fabs(l), std::fabs(r));
+				const float want = peak > ceiling ? ceiling / peak : 1.f;
+				limGain = want < limGain ? want : want + (limGain - want) * rel;
+				L[i] = L[i] * (1 - mix) + std::clamp(l * limGain, -ceiling, ceiling) * out * mix;
+				R[i] = R[i] * (1 - mix) + std::clamp(r * limGain, -ceiling, ceiling) * out * mix;
+			}
 			break;
 		}
 		default: break;

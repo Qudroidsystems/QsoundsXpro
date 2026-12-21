@@ -687,7 +687,7 @@ class LiveFx {
   int type;
   double mix, a, b, c, d;
 
-  static const types = ['Off', 'Phaser', 'Flanger', 'Chorus', 'Rotary', 'Distortion', 'EQ', 'Freq shifter', 'Ring mod', 'Tape', 'Resonator'];
+  static const types = ['Off', 'Phaser', 'Flanger', 'Chorus', 'Rotary', 'Distortion', 'EQ', 'Freq shifter', 'Ring mod', 'Tape', 'Resonator', 'Spring reverb', 'Combulator', 'Bit crusher', 'Limiter'];
 
   /// What knobs A–D do for each type.
   static const knobs = <List<String>>[
@@ -702,6 +702,10 @@ class LiveFx {
     ['Frequency', 'Shape', 'Stereo', ''],
     ['Drive', 'Wow', 'Tone', 'Hiss'],
     ['Pitch', 'Resonance', 'Spread', ''],
+    ['Decay', 'Tone', 'Chirp', 'Length'],
+    ['Pitch', 'Feedback', 'Spread', 'Tone'],
+    ['Bits', 'Rate', 'Tone', 'Output'],
+    ['Drive', 'Release', 'Width', 'Output'],
   ];
 
   List<double> get values => [a, b, c, d];

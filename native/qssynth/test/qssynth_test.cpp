@@ -368,12 +368,12 @@ int main()
 		qs_synth_destroy(m);
 	}
 	{  // Every effect at strong settings stays clean and keeps sound coming.
-		for (int type = 1; type <= 10; type++) {
+		for (int type = 1; type <= 14; type++) {
 			const int s = qs_synth_create(R);
 			qs_synth_param(s, QS_AMP_S, 1);
 			for (int k = 0; k < QS_FX_SLOTS; k++) {
 				const int b = QS_FX + k * QS_FX_STRIDE;
-				qs_synth_param(s, b + QS_FX_TYPE, static_cast<float>(k == 0 ? type : (type + k) % 11));
+				qs_synth_param(s, b + QS_FX_TYPE, static_cast<float>(k == 0 ? type : (type + k) % 15));
 				qs_synth_param(s, b + QS_FX_MIX, 1);
 				qs_synth_param(s, b + QS_FX_A, 0.9f);
 				qs_synth_param(s, b + QS_FX_B, 0.9f);
@@ -538,6 +538,76 @@ int main()
 		}
 		CHECK(low < 1e-3, "own wavetable aliases below the note: %.5f", low);
 		qs_synth_destroy(s);
+	}
+	{  // The new rack effects do what they say.
+		auto setFx = [](int s, int type, float a, float b, float c, float d) {
+			qs_synth_param(s, QS_FX + QS_FX_TYPE, static_cast<float>(type));
+			qs_synth_param(s, QS_FX + QS_FX_MIX, 1);
+			qs_synth_param(s, QS_FX + QS_FX_A, a);
+			qs_synth_param(s, QS_FX + QS_FX_B, b);
+			qs_synth_param(s, QS_FX + QS_FX_C, c);
+			qs_synth_param(s, QS_FX + QS_FX_D, d);
+		};
+		auto power = [](const std::vector<float>& b, double hz) {
+			double re = 0, im = 0;
+			for (size_t i = 0; i < b.size() / 2; i++) {
+				re += b[i * 2] * std::cos(2 * M_PI * hz * i / R);
+				im += b[i * 2] * std::sin(2 * M_PI * hz * i / R);
+			}
+			return (re * re + im * im) / (b.size() / 2);
+		};
+		{  // Spring: still sounding half a second after a short note has stopped.
+			const int s = sine();
+			qs_synth_param(s, QS_AMP_R, 0.01f);
+			setFx(s, 11, 0.7f, 0.5f, 0.6f, 0.5f);
+			qs_synth_midi(s, 0x90, 60, 100);
+			render(s, 0.1);
+			qs_synth_midi(s, 0x80, 60, 0);
+			render(s, 0.5);
+			const auto tail = render(s, 0.2);
+			CHECK(clean(tail) && rms(tail) > 0.003, "spring: no tail %.4f", rms(tail));
+			qs_synth_destroy(s);
+		}
+		{  // Combulator on noise: rings at its pitch (A = 0.5: 55 * 32^0.5 = 311 Hz).
+			const int s = qs_synth_create(R);
+			qs_synth_param(s, QS_OSC + QS_OSC_ON, 0);
+			qs_synth_param(s, QS_NOISE, 1);
+			qs_synth_param(s, QS_AMP_S, 1);
+			setFx(s, 12, 0.5f, 0.95f, 0, 1);
+			qs_synth_midi(s, 0x90, 60, 100);
+			render(s, 0.2);
+			const auto b = render(s, 1.0);
+			const double hz = 55 * std::sqrt(32.0);
+			CHECK(clean(b) && power(b, hz) > 20 * power(b, hz * 1.5), "combulator not tuned: %.5f vs %.5f", power(b, hz), power(b, hz * 1.5));
+			qs_synth_destroy(s);
+		}
+		{  // Crusher at 2 bits: the sound jumps between a few levels and stays flat in between.
+			const int s = sine();
+			setFx(s, 13, 1, 0, 1, 0.5f);
+			qs_synth_midi(s, 0x90, 60, 127);
+			render(s, 0.1);
+			const auto b = render(s, 0.2);
+			int flat = 0, total = 0;
+			for (size_t i = 2; i < b.size(); i += 2, total++)
+				if (std::fabs(b[i] - b[i - 2]) < 0.001f) flat++;
+			CHECK(clean(b) && flat > total * 0.9 && rms(b) > 0.01, "crusher: %d of %d flat, rms %.3f", flat, total, rms(b));
+			qs_synth_destroy(s);
+		}
+		{  // Limiter: a loud chord driven +24 dB stays under the ceiling; width 0 makes mono.
+			const int s = qs_synth_create(R);
+			qs_synth_param(s, QS_AMP_S, 1);
+			qs_synth_param(s, QS_OSC + QS_OSC_UNISON, 5);
+			setFx(s, 14, 1, 0.3f, 0, 0.5f);
+			for (int n : {48, 55, 60, 64, 67}) qs_synth_midi(s, 0x90, n, 127);
+			const auto b = render(s, 1.0);
+			float peak = 0, side = 0;
+			for (size_t i = 0; i < b.size(); i += 2) {
+				peak = std::fmax(peak, std::fmax(std::fabs(b[i]), std::fabs(b[i + 1])));
+				side = std::fmax(side, std::fabs(b[i] - b[i + 1]));
+			}
+			CHECK(peak <= 0.891f && rms(b) > 0.3 && side < 1e-5f, "limiter: peak %.3f, rms %.3f, side %.5f", peak, rms(b), side);
+			qs_synth_destroy(s);
+		}
 	}
 	{  // Speed: 16 notes × 2 oscillators × 7 unison voices, filter, delay, reverb.
 		const int s = qs_synth_create(R);

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import '../../audio/keys/keys_fx.dart';
+import '../../audio/keys/plugin_host.dart';
 import '../../audio/multitrack/ms_model.dart';
 import '../../controllers/nav.dart';
 import '../../controllers/record_studio.dart';
@@ -85,6 +87,7 @@ class _RecordStudioScreenState extends State<RecordStudioScreen> {
       bindings: {
         const SingleActivator(LogicalKeyboardKey.space): () => _run(_s.togglePlay),
         const SingleActivator(LogicalKeyboardKey.keyR): () => _run(_s.record),
+        const SingleActivator(LogicalKeyboardKey.keyP): _s.togglePunch,
         const SingleActivator(LogicalKeyboardKey.enter): () => _run(() async {
               await _s.stop();
               _s.seek(0);
@@ -148,6 +151,7 @@ class _RecordStudioScreenState extends State<RecordStudioScreen> {
                   height: _rulerH + p.tracks.length * _rowH + 48,
                   child: Stack(children: [
                     Positioned(left: 0, right: 0, top: 0, height: _rulerH, child: _Ruler(perSample: perSample, width: width)),
+                    if (p.punch) ..._punchBar(perSample),
                     for (var i = 0; i < p.tracks.length; i++)
                       Positioned(left: 0, right: 0, top: _rulerH + i * _rowH, height: _rowH, child: _Lane(track: p.tracks[i], index: i, perSample: perSample)),
                     // The playhead.
@@ -228,6 +232,10 @@ class _Toolbar extends StatelessWidget {
           onChanged: s.setCountIn,
         ),
         _Toggle(icon: Icons.grid_4x4, label: 'Snap', on: p.snap, onTap: () => s.setSnap(!p.snap)),
+        Tooltip(
+          message: 'Punch in and out (P): record only between two points, set on the ruler',
+          child: _Toggle(icon: Icons.compress, label: 'Punch', on: p.punch, onTap: s.togglePunch),
+        ),
         _Btn(icon: Icons.zoom_out, tip: 'Zoom out', onTap: () => onZoom(1 / 1.4)),
         _Btn(icon: Icons.zoom_in, tip: 'Zoom in', onTap: () => onZoom(1.4)),
         _Btn(icon: Icons.undo, tip: 'Undo (⌘Z)', onTap: s.canUndo ? s.undo : null),
@@ -386,6 +394,7 @@ class _ClipBar extends StatelessWidget {
             child: _TextBtn(icon: Icons.layers_outlined, label: 'Takes (${c.alts.length + 1})', menu: true),
           ),
         _TextBtn(icon: Icons.content_cut, label: 'Split (S)', onTap: s.splitAtPlayhead),
+        _TextBtn(icon: Icons.compress, label: 'Punch here', onTap: s.punchClip),
         _TextBtn(icon: Icons.copy_all_outlined, label: 'Duplicate', onTap: s.duplicateClip),
         _TextBtn(
           icon: Icons.graphic_eq,
@@ -478,7 +487,7 @@ class _TrackHeader extends StatelessWidget {
               _Small(label: 'M', tip: 'Mute', on: t.mute, color: Qs.orange, onTap: () => s.toggleMute(t.id)),
               _Small(label: 'S', tip: 'Solo', on: t.solo, color: Qs.yellow, onTap: () => s.toggleSolo(t.id)),
               if (!compact || !several) // in a narrow window, the track's menu has them
-                _Small(label: 'FX', tip: 'Effects', on: !t.fx.isEmpty, color: Qs.purple, onTap: () => _editFx(context, t)),
+                _Small(label: 'FX', tip: 'Effects', on: !t.fx.isEmpty || t.plugins.any((x) => x.on), color: Qs.purple, onTap: () => _editFx(context, t)),
               if (several) _InputPicker(track: t),
               if (!compact) ...[
                 const SizedBox(width: 4),
@@ -585,6 +594,48 @@ class _Ruler extends StatelessWidget {
   }
 }
 
+/// The punch region on the ruler: drag its ends, or the middle to move it.
+List<Widget> _punchBar(double perSample) {
+  final s = RecordStudio.to;
+  final p = s.p;
+  final x0 = p.punchIn * perSample, x1 = p.punchOut * perSample;
+  Widget grip(double left, double width, MouseCursor cursor, void Function(int moved) move, {Widget? child}) => Positioned(
+        left: left,
+        width: width,
+        top: _rulerH - 12,
+        height: 12,
+        child: MouseRegion(
+          cursor: cursor,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onHorizontalDragStart: (_) {
+              _Drag.dx = 0;
+              _Drag.origin = p.punchIn;
+              _Drag.end = p.punchOut;
+            },
+            onHorizontalDragUpdate: (d) {
+              _Drag.dx += d.delta.dx;
+              move((_Drag.dx / perSample).round());
+            },
+            onHorizontalDragEnd: (_) => s.setPunch(p.punchIn, p.punchOut, done: true),
+            child: child,
+          ),
+        ),
+      );
+  Widget end(BorderRadius r) => Center(child: Container(width: 6, decoration: BoxDecoration(color: Qs.red, borderRadius: r)));
+  return [
+    grip(x0, max(1, x1 - x0), SystemMouseCursors.grab, (by) {
+      final at = max(0, s.snap(_Drag.origin + by));
+      s.setPunch(at, at + _Drag.end - _Drag.origin);
+    }, child: Container(margin: const EdgeInsets.symmetric(vertical: 2), color: Qs.red.withValues(alpha: 0.35))),
+    grip(x0 - 7, 14, SystemMouseCursors.resizeLeftRight, (by) => s.setPunch(min(s.snap(_Drag.origin + by), _Drag.end - RecordStudio.rate ~/ 4), _Drag.end),
+        child: end(const BorderRadius.horizontal(left: Radius.circular(3)))),
+    grip(x1 - 7, 14, SystemMouseCursors.resizeLeftRight, (by) => s.setPunch(_Drag.origin, s.snap(_Drag.end + by)),
+        child: end(const BorderRadius.horizontal(right: Radius.circular(3)))),
+    for (final x in [x0, x1]) Positioned(left: x - 0.5, width: 1, top: _rulerH, bottom: 48, child: IgnorePointer(child: ColoredBox(color: Qs.red.withValues(alpha: 0.5)))),
+  ];
+}
+
 class _RulerPainter extends CustomPainter {
   _RulerPainter({required this.perBar, required this.perBeat, required this.panel, required this.line, required this.text});
 
@@ -651,7 +702,7 @@ class _Lane extends StatelessWidget {
           Obx(() {
             if (!s.recording.value || !s.isArmed(t.id) || s.playhead.value <= s.recFrom.value) return const SizedBox.shrink();
             final left = s.recFrom.value * perSample;
-            final w = (s.playhead.value - s.recFrom.value) * perSample;
+            final w = (min(s.playhead.value, s.recTo.value ?? s.playhead.value) - s.recFrom.value) * perSample;
             return Positioned(
               left: left,
               width: w,
@@ -818,7 +869,7 @@ class _ClipView extends StatelessWidget {
 
 /// The one drag in progress (the clip's widget is rebuilt while it moves, so not kept there).
 class _Drag {
-  static int origin = 0;
+  static int origin = 0, end = 0;
   static double dx = 0, dy = 0;
 }
 
@@ -980,7 +1031,7 @@ class _FxButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final on = !track.fx.isEmpty;
+    final on = !track.fx.isEmpty || track.plugins.any((x) => x.on);
     final names = <String>[
       if (track.fx.eqOn) 'EQ',
       if (track.fx.filterOn) 'Filter',
@@ -990,6 +1041,8 @@ class _FxButton extends StatelessWidget {
       if (track.fx.delayOn) 'Delay',
       if (track.fx.reverbOn) 'Reverb',
       if (track.fx.lfoOn) 'LFO',
+      for (final x in track.plugins)
+        if (x.on) x.name,
     ];
     return InkWell(
       onTap: () => _editFx(context, track),
@@ -1062,7 +1115,7 @@ class _InputPanel extends StatelessWidget {
               contentPadding: EdgeInsets.zero,
               dense: true,
               title: Text('Hear yourself', style: Qs.body),
-              subtitle: Text('The armed tracks, with their effects. Headphones only: speakers will howl.', style: Qs.small.copyWith(fontSize: 11)),
+              subtitle: Text('The armed tracks, with their built-in effects (not plug-ins). Headphones only: speakers will howl.', style: Qs.small.copyWith(fontSize: 11)),
               value: s.monitor.value,
               activeThumbColor: Qs.purple,
               onChanged: (v) => onRun(() => s.setMonitor(v)),
@@ -1168,6 +1221,7 @@ Future<void> _editFx(BuildContext context, MsTrack t) async {
                   ),
               ]),
               const SizedBox(height: 12),
+              _Plugins(trackId: t.id),
               section('EQ', fx.eqOn, (v) => fx.eqOn = v, [
                 knob('Low', fx.eqLow, 0, 2, (v) => fx.eqLow = v, show: _db),
                 knob('Mid', fx.eqMid, 0, 2, (v) => fx.eqMid = v, show: _db),
@@ -1238,6 +1292,70 @@ Future<void> _editFx(BuildContext context, MsTrack t) async {
       );
     }),
   );
+}
+
+/// The track's effect plug-ins. Changes here count at once, without the dialog's Apply.
+class _Plugins extends StatelessWidget {
+  const _Plugins({required this.trackId});
+
+  final String trackId;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = RecordStudio.to;
+    if (!Platform.isMacOS && !Platform.isWindows) return const SizedBox.shrink();
+    Future<void> run(Future<void> Function() job) async {
+      try {
+        await job();
+      } catch (e) {
+        if (context.mounted) Toaster.show(context, '$e');
+      }
+    }
+
+    return Obx(() {
+      s.version.value;
+      final list = s.track(trackId)?.plugins ?? const <MsPlugin>[];
+      final host = Get.isRegistered<PluginHost>() ? PluginHost.to : null;
+      final found = [...?host?.plugins.where((x) => x.format == 'vst3' && x.kind == 'effect')];
+      final looking = host?.scanning.value ?? false;
+      return Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+        decoration: BoxDecoration(color: Qs.field, borderRadius: Qs.r, border: Border.all(color: list.any((x) => x.on) ? Qs.purple : Qs.line)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('VST3 plug-ins', style: Qs.body.copyWith(fontWeight: FontWeight.w700)),
+          Text(
+            s.rack == null ? 'These need the plug-in library: run native/qsvst3/build_mac.sh once and restart Qsounds.' : 'After the effects below, in this order. Changes here are kept straight away.',
+            style: Qs.small.copyWith(fontSize: 11),
+          ),
+          for (final (i, x) in list.indexed)
+            Row(children: [
+              Expanded(child: Text(x.name, overflow: TextOverflow.ellipsis, style: Qs.body)),
+              if (i > 0) IconButton(tooltip: 'Earlier', iconSize: 18, onPressed: () => s.raisePlugin(x.id), icon: Icon(Icons.arrow_upward, color: Qs.muted)),
+              IconButton(tooltip: 'Open its window', iconSize: 18, onPressed: s.rack == null ? null : () => run(() => s.openPlugin(x.id)), icon: Icon(Icons.tune, color: Qs.purple)),
+              IconButton(tooltip: 'Remove', iconSize: 18, onPressed: () => s.removePlugin(x.id), icon: Icon(Icons.close, color: Qs.muted)),
+              Switch(value: x.on, onChanged: (_) => s.togglePlugin(x.id), activeThumbColor: Qs.purple),
+            ]),
+          if (s.rack != null && host != null)
+            Wrap(spacing: 6, children: [
+              if (found.isNotEmpty)
+                PopupMenuButton<PluginInfo>(
+                  tooltip: 'Add a plug-in',
+                  color: Qs.raised,
+                  onSelected: (x) => s.addPlugin(trackId, path: x.path, classId: x.id, name: x.name, vendor: x.vendor),
+                  itemBuilder: (_) => [for (final x in found) PopupMenuItem(value: x, child: Text(x.vendor.isEmpty ? x.name : '${x.name} · ${x.vendor}'))],
+                  child: Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text('Add plug-in…', style: TextStyle(color: Qs.purple, fontSize: 12, fontWeight: FontWeight.w600))),
+                ),
+              TextButton(
+                onPressed: looking ? null : host.scan,
+                child: Text(looking ? 'Looking for plug-ins…' : (found.isEmpty ? 'Find my plug-ins' : 'Look again'), style: TextStyle(color: Qs.purple, fontSize: 12)),
+              ),
+              if (!looking && found.isEmpty && host.plugins.isNotEmpty) Text('No VST3 effects were found.', style: Qs.small),
+            ]),
+        ]),
+      );
+    });
+  }
 }
 
 /// Starting points for recorded tracks.

@@ -144,6 +144,15 @@ List<SynthPatch> liveFactoryPatches() => [
               a: 0.001, d: 2.2, s: 0.2, r: 0.35,
               live: LiveSettings(filterOn: false, fmRoute: 1, fmDepth: 0.05, modD: 0.6, mods: [_m(_modEnv, _fmDepth, 0.14), _m(_velocity, _fmDepth, 0.06)],
                   rack: [LiveFx(type: 3, mix: 0.4, a: 0.3, b: 0.4, c: 1, d: 0.4)], reverbMix: 0.2))),
+      _p('twang', 'Spring Twang', 'Plucks & keys', [_o(_W.string, shape: 0.75, level: 0.9), _o(_W.square, shape: 0.3, level: 0.2)],
+          a: 0.001, d: 3, s: 0.4, r: 0.4,
+          live: LiveSettings(filterType: _lp12, cutoff: 3800, keyTrack: 0.5, drive: 0.2, mods: [_m(_velocity, _cutoff, 0.15), _m(_macro1, _cutoff, 0.35)],
+              lfos: [LiveLfo(rate: 5.5)],
+              rack: [LiveFx(type: 11, mix: 0.4, a: 0.55, b: 0.45, c: 0.65, d: 0.5)])),
+      _p('crushkeys', 'Crushed Keys', 'Plucks & keys', [_o(_W.sine, unison: 2, spread: 4), _o(_W.sine, level: 0)],
+          a: 0.001, d: 2, s: 0.2, r: 0.3,
+          live: LiveSettings(filterOn: false, fmRoute: 1, fmDepth: 0.06, modD: 0.6, mods: [_m(_modEnv, _fmDepth, 0.12), _m(_macro1, _fmDepth, 0.3)],
+              rack: [LiveFx(type: 13, mix: 0.8, a: 0.7, b: 0.55, c: 0.55, d: 0.5), LiveFx(type: 11, mix: 0.25, a: 0.4, b: 0.4, c: 0.5, d: 0.4)])),
       // ----------------------------------------------------------- effects
       _p('steps', 'Step Machine', 'Effects', [_o(_W.saw, unison: 3, spread: 12, level: 0.8), _o(_W.square, octave: -1, shape: 0.4, level: 0.5)],
           gain: 0.45, a: 0.005, d: 0.5, s: 1, r: 0.3,
@@ -169,6 +178,11 @@ List<SynthPatch> liveFactoryPatches() => [
           live: LiveSettings(filterType: _lp12, cutoff: 700, resonance: 0.3, f2On: true, f2Type: _bp, f2Cutoff: 1400, f2Resonance: 0.5, filterRoute: 1,
               lfos: [LiveLfo(rate: 0.07), LiveLfo(rate: 0.05, shape: 1)], mods: [_m(_lfo1, _cutoff, 0.2), _m(_lfo2, _cutoff2, 0.3), _m(_macro1, _cutoff, 0.35)],
               rack: [LiveFx(type: 10, mix: 0.3, a: 0.25, b: 0.6, c: 0.5), LiveFx(type: 1, mix: 0.35, a: 0.08, b: 0.6, c: 0.5, d: 0.5)], reverbMix: 0.4, reverbSize: 0.95)),
+      _p('metal', 'Comb Metal', 'Effects', [_o(_W.saw, unison: 3, spread: 15, level: 0.6)],
+          noise: 0.3, a: 0.01, d: 0.8, s: 0.7, r: 1.2,
+          live: LiveSettings(filterType: _lp12, cutoff: 6000, lfos: [LiveLfo(rate: 0.2)], mods: [_m(_macro1, _cutoff, 0.3)],
+              rack: [LiveFx(type: 12, mix: 0.85, a: 0.3, b: 0.88, c: 0.7, d: 0.6), LiveFx(type: 14, mix: 1, a: 0.2, b: 0.4, c: 0.8, d: 0.4)],
+              reverbMix: 0.25, reverbSize: 0.7)),
     ];
 
 typedef _W = SynthWave;
